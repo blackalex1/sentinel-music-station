@@ -229,17 +229,27 @@ impl AudioPlayer {
                                 }
                                 if let Some(track) = self.queue.current().cloned() {
                                     let dur_ms = track.duration.map(|d| (d * 1000.0) as u64).unwrap_or(0);
-                                    if let Ok(()) = self.load_and_play_meta(&track).await {
-                                        track_started_at = Some(Instant::now());
-                                        accumulated_position = Duration::ZERO;
-                                        self.idle_since = None;
-                                        let mut state = self.state_tx.borrow().clone();
-                                        state.is_playing = true;
-                                        state.position_ms = 0;
-                                        state.duration_ms = dur_ms;
-                                        state.current_track = Some(track);
-                                        state.queue = self.queue.tracks();
-                                        let _ = self.state_tx.send(state);
+                                    let resume_pos_ms = accumulated_position.as_millis() as u64;
+                                    let should_resume = resume_pos_ms > 0 && (dur_ms == 0 || resume_pos_ms + 2000 < dur_ms);
+
+                                    match self.start_or_resume_track(&track, resume_pos_ms).await {
+                                        Ok(()) => {
+                                            track_started_at = Some(Instant::now());
+                                            if !should_resume {
+                                                accumulated_position = Duration::ZERO;
+                                            }
+                                            self.idle_since = None;
+                                            let mut state = self.state_tx.borrow().clone();
+                                            state.is_playing = true;
+                                            state.position_ms = accumulated_position.as_millis() as u64;
+                                            state.duration_ms = dur_ms;
+                                            state.current_track = Some(track);
+                                            state.queue = self.queue.tracks();
+                                            let _ = self.state_tx.send(state);
+                                        }
+                                        Err(e) => {
+                                            error!("Ошибка запуска/возобновления трека {}: {:#}", track.id, e);
+                                        }
                                     }
                                 }
                             } else {
@@ -271,6 +281,7 @@ impl AudioPlayer {
                             }
                             let mut state = self.state_tx.borrow().clone();
                             state.is_playing = false;
+                            state.position_ms = accumulated_position.as_millis() as u64;
                             let _ = self.state_tx.send(state);
                         }
                         PlayerCommand::TogglePlay => {
@@ -280,7 +291,7 @@ impl AudioPlayer {
                             let mut is_playing = false;
 
                             if is_empty {
-                                // Если ничего не играло, запускаем трек из очереди или подтягиваем с сервера
+                                // Если ничего не играло или плеер был выгружен в сон, запускаем/возобновляем трек
                                 if self.queue.is_empty() {
                                     if let Ok(tracks) = self.loader.fetch_server_tracks().await {
                                         self.queue.set_queue(tracks, 0);
@@ -288,17 +299,27 @@ impl AudioPlayer {
                                 }
                                 if let Some(track) = self.queue.current().cloned() {
                                     let dur_ms = track.duration.map(|d| (d * 1000.0) as u64).unwrap_or(0);
-                                    if let Ok(()) = self.load_and_play_meta(&track).await {
-                                        track_started_at = Some(Instant::now());
-                                        accumulated_position = Duration::ZERO;
-                                        self.idle_since = None;
-                                        let mut state = self.state_tx.borrow().clone();
-                                        state.is_playing = true;
-                                        state.position_ms = 0;
-                                        state.duration_ms = dur_ms;
-                                        state.current_track = Some(track);
-                                        state.queue = self.queue.tracks();
-                                        let _ = self.state_tx.send(state);
+                                    let resume_pos_ms = accumulated_position.as_millis() as u64;
+                                    let should_resume = resume_pos_ms > 0 && (dur_ms == 0 || resume_pos_ms + 2000 < dur_ms);
+
+                                    match self.start_or_resume_track(&track, resume_pos_ms).await {
+                                        Ok(()) => {
+                                            track_started_at = Some(Instant::now());
+                                            if !should_resume {
+                                                accumulated_position = Duration::ZERO;
+                                            }
+                                            self.idle_since = None;
+                                            let mut state = self.state_tx.borrow().clone();
+                                            state.is_playing = true;
+                                            state.position_ms = accumulated_position.as_millis() as u64;
+                                            state.duration_ms = dur_ms;
+                                            state.current_track = Some(track);
+                                            state.queue = self.queue.tracks();
+                                            let _ = self.state_tx.send(state);
+                                        }
+                                        Err(e) => {
+                                            error!("Ошибка запуска/возобновления трека {}: {:#}", track.id, e);
+                                        }
                                     }
                                 }
                             } else if is_paused {
@@ -329,6 +350,7 @@ impl AudioPlayer {
                                 }
                                 let mut state = self.state_tx.borrow().clone();
                                 state.is_playing = false;
+                                state.position_ms = accumulated_position.as_millis() as u64;
                                 let _ = self.state_tx.send(state);
                             }
                         }
@@ -790,18 +812,45 @@ impl AudioPlayer {
         self.load_and_play_track_at(track_id, 0, true).await
     }
 
+    /// Загрузка и запуск трека на основе метаданных с заданной позиции
+    async fn load_and_play_meta_at(&mut self, track: &TrackMeta, position_ms: u64, auto_play: bool) -> Result<()> {
+        if track.is_preview && track.candidate_id.is_some() {
+            self.load_and_play_candidate_preview(track.candidate_id.as_deref().unwrap(), position_ms, auto_play).await
+        } else {
+            self.load_and_play_track_at(track.id, position_ms, auto_play).await
+        }
+    }
+
     /// Загрузка и запуск трека на основе метаданных (с поддержкой предпрослушивания кандидатов)
     async fn load_and_play_meta(&mut self, track: &TrackMeta) -> Result<()> {
-        if track.is_preview && track.candidate_id.is_some() {
-            self.load_and_play_candidate_preview(track.candidate_id.as_deref().unwrap(), 0, true).await
+        self.load_and_play_meta_at(track, 0, true).await
+    }
+
+    /// Запуск или возобновление трека с учетом сохраненной позиции
+    async fn start_or_resume_track(&mut self, track: &TrackMeta, resume_pos_ms: u64) -> Result<()> {
+        let dur_ms = track.duration.map(|d| (d * 1000.0) as u64).unwrap_or(0);
+        let should_resume = resume_pos_ms > 0 && (dur_ms == 0 || resume_pos_ms + 2000 < dur_ms);
+
+        if should_resume {
+            info!("▶️ Возобновление трека '{}' с позиции {:.1} сек (после паузы)", track.title, resume_pos_ms as f64 / 1000.0);
+            if let (Some(cur_id), Some(audio_bytes)) = (self.current_track_id, self.current_audio_data.clone()) {
+                if cur_id == track.id && !track.is_preview {
+                    self.seek_and_play(audio_bytes, resume_pos_ms, true)
+                } else {
+                    self.load_and_play_meta_at(track, resume_pos_ms, true).await
+                }
+            } else {
+                self.load_and_play_meta_at(track, resume_pos_ms, true).await
+            }
         } else {
-            self.load_and_play_track(track.id).await
+            self.load_and_play_meta(track).await
         }
     }
 
     /// Перемотка трека на заданную позицию без повторного скачивания по сети
     fn seek_and_play(&mut self, audio_bytes: bytes::Bytes, position_ms: u64, auto_play: bool) -> Result<()> {
         sync_hardware_routing(&mut self.jack_state, &self.config.audio_routing);
+        self.current_audio_data = Some(audio_bytes.clone());
 
         let cursor = Cursor::new(audio_bytes);
         let mut decoder = Decoder::new(cursor)
