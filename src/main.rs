@@ -258,7 +258,7 @@ async fn run_daemon(
     let (state_tx, state_rx) = watch::channel(initial_state);
     let (is_connected_tx, _) = watch::channel(false);
     let (display_tx, display_rx) = mpsc::channel(32);
-    let (is_active_tx, is_active_rx) = watch::channel(false);
+    let (is_active_tx, is_active_rx) = watch::channel(true);
 
     // Автоматическое пробуждение Sentinel при получении команды воспроизведения с телефона/веб-плеера
     let is_active_tx_clone = is_active_tx.clone();
@@ -272,28 +272,9 @@ async fn run_daemon(
                     let _ = display_tx_clone.send(DisplayCommand::Active).await;
                 }
                 VoiceInterceptor::stop_alice_playback();
-            } else if matches!(cmd, PlayerCommand::Stop) {
-                if *is_active_tx_clone.borrow() {
-                    info!("🛑 Команда остановки: возврат в режим ожидания для Алисы");
-                    let _ = is_active_tx_clone.send(false);
-                    let _ = display_tx_clone.send(DisplayCommand::PassThrough).await;
-                }
             }
             if player_cmd_tx.send(cmd).await.is_err() {
                 break;
-            }
-        }
-    });
-
-    // Мониторинг соединения: при потере связи с сервером (если музыка не играет) возвращаем управление Алисе
-    let is_active_tx_conn = is_active_tx.clone();
-    let state_rx_conn = state_rx.clone();
-    let mut is_connected_rx = is_connected_tx.subscribe();
-    tokio::spawn(async move {
-        while is_connected_rx.changed().await.is_ok() {
-            let connected = *is_connected_rx.borrow();
-            if !connected && !state_rx_conn.borrow().is_playing {
-                let _ = is_active_tx_conn.send(false);
             }
         }
     });
