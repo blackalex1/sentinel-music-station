@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -7,22 +8,22 @@ use tracing::info;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StationConfig {
     /// URL сервера Sentinel Music (например, https://music.local:8000)
-    pub server_url: String,
+    server_url: String,
 
     /// Токен авторизации (API токен пользователя)
-    pub auth_token: String,
+    auth_token: String,
 
     /// Уникальный идентификатор устройства (если не указан, генерируется из hostname/MAC)
     #[serde(default = "default_device_id")]
-    pub device_id: String,
+    device_id: String,
 
     /// Отображаемое имя колонки в приложениях (Sentinel Connect)
     #[serde(default = "default_device_name")]
-    pub device_name: String,
+    device_name: String,
 
     /// Тип устройства (для сервера: player, remote, hybrid)
     #[serde(default = "default_device_type")]
-    pub device_type: String,
+    device_type: String,
 
     /// Имя аудиоустройства ALSA (например: "default", "plughw:0,0")
     #[serde(default = "default_audio_device")]
@@ -296,8 +297,141 @@ impl StationConfig {
         Ok(u.to_string())
     }
 
+    /// Формирование полного HTTP URL для указанного API-пути сервера
+    pub fn endpoint_url(&self, path: &str) -> String {
+        let base = self.server_url.trim_end_matches('/');
+        if path.is_empty() {
+            base.to_string()
+        } else if path.starts_with('/') {
+            format!("{}{}", base, path)
+        } else {
+            format!("{}/{}", base, path)
+        }
+    }
+
     /// Формирование полного HTTP URL для аудиопотока трека
     pub fn stream_url(&self, track_id: i64) -> String {
-        format!("{}/api/stream/{}", self.server_url.trim_end_matches('/'), track_id)
+        self.endpoint_url(&format!("/api/stream/{}", track_id))
+    }
+
+    /// Формирование полного HTTP URL для обложки трека
+    pub fn cover_url(&self, track_id: i64) -> String {
+        self.endpoint_url(&format!("/api/covers/{}", track_id))
+    }
+
+    /// Применение токена авторизации к исходящему HTTP-запросу
+    pub fn apply_auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.auth_token.is_empty() {
+            request
+        } else {
+            request.header("Authorization", format!("Bearer {}", self.auth_token))
+        }
+    }
+
+    /// Создание настроенного HTTP-клиента с учётом allow_insecure_ssl и таймаута
+    pub fn build_http_client(&self, timeout: Option<Duration>) -> Result<reqwest::Client> {
+        let mut builder = reqwest::Client::builder();
+        if let Some(t) = timeout {
+            builder = builder.timeout(t);
+        }
+        if self.allow_insecure_ssl {
+            builder = builder
+                .danger_accept_invalid_certs(true)
+                .danger_accept_invalid_hostnames(true);
+        }
+        Ok(builder.build()?)
+    }
+
+    /// Построение авторизованного GET-запроса к эндпоинту сервера
+    pub fn authorized_get(&self, client: &reqwest::Client, path: &str) -> reqwest::RequestBuilder {
+        self.apply_auth(client.get(self.endpoint_url(path)))
+    }
+
+    /// Построение авторизованного POST-запроса команды удалённого управления к текущему устройству
+    pub fn remote_command_request(
+        &self,
+        client: &reqwest::Client,
+        command: &str,
+        payload: serde_json::Value,
+    ) -> reqwest::RequestBuilder {
+        let endpoint = self.endpoint_url("/api/remote/command");
+        let req = client.post(&endpoint).json(&serde_json::json!({
+            "target_device_id": self.device_id,
+            "command": command,
+            "payload": payload,
+        }));
+        self.apply_auth(req)
+    }
+
+    /// Создание клонированной конфигурации для режима TUI-контроллера (remote)
+    pub fn as_tui_remote_config(&self) -> Self {
+        let mut tui_cfg = self.clone();
+        tui_cfg.device_id = format!("{}-tui", self.device_id);
+        tui_cfg.device_name = format!("{} (TUI)", self.device_name);
+        tui_cfg.device_type = "remote".to_string();
+        tui_cfg
+    }
+
+    /// Проверка совпадения идентификатора устройства с текущим устройством конфигурации
+    pub fn is_same_device(&self, other_id: Option<&str>) -> bool {
+        other_id == Some(self.device_id.as_str())
+    }
+
+    /// Вывод сводки подключения к серверу для CLI-команды `status`
+    pub fn print_status_summary(&self) {
+        println!("Сервер: {}", self.server_url);
+        println!("Имя устройства: {}", self.device_name);
+        println!("ID устройства: {}", self.device_id);
+    }
+
+    /// Строковое описание устройства и сервера для лога запуска
+    pub fn describe_identity(&self) -> String {
+        format!("'{}' (id: {}, сервер: {})", self.device_name, self.device_id, self.server_url)
+    }
+
+    /// Отображаемые метки устройства и сервера для TUI-интерфейса
+    pub fn tui_header_labels(&self) -> (&str, &str) {
+        (&self.device_name, &self.server_url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> StationConfig {
+        let mut cfg = StationConfig::default();
+        cfg.server_url = "https://music.local:8000/".to_string();
+        cfg.auth_token = "tok_secret".to_string();
+        cfg.device_id = "station-1".to_string();
+        cfg.device_name = "Гостиная".to_string();
+        cfg.device_type = "player".to_string();
+        cfg
+    }
+
+    #[test]
+    fn test_endpoint_and_media_urls() {
+        let cfg = sample_config();
+        assert_eq!(cfg.endpoint_url(""), "https://music.local:8000");
+        assert_eq!(cfg.endpoint_url("/api/system/version"), "https://music.local:8000/api/system/version");
+        assert_eq!(cfg.stream_url(42), "https://music.local:8000/api/stream/42");
+        assert_eq!(cfg.cover_url(42), "https://music.local:8000/api/covers/42");
+    }
+
+    #[test]
+    fn test_websocket_url_and_identity() {
+        let cfg = sample_config();
+        let ws = cfg.websocket_url().unwrap();
+        assert!(ws.starts_with("wss://music.local:8000/api/remote/ws?"));
+        assert!(ws.contains("token=tok_secret"));
+        assert!(ws.contains("device_id=station-1"));
+        assert!(cfg.is_same_device(Some("station-1")));
+        assert!(!cfg.is_same_device(Some("other")));
+
+        let tui = cfg.as_tui_remote_config();
+        assert!(tui.is_same_device(Some("station-1-tui")));
+        let (tui_name, tui_server) = tui.tui_header_labels();
+        assert_eq!(tui_name, "Гостиная (TUI)");
+        assert_eq!(tui_server, "https://music.local:8000/");
     }
 }

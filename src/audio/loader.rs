@@ -14,16 +14,7 @@ pub struct TrackLoader {
 
 impl TrackLoader {
     pub fn new(config: Arc<StationConfig>) -> Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30));
-
-        if config.allow_insecure_ssl {
-            builder = builder
-                .danger_accept_invalid_certs(true)
-                .danger_accept_invalid_hostnames(true);
-        }
-
-        let http_client = builder.build()?;
+        let http_client = config.build_http_client(Some(Duration::from_secs(30)))?;
 
         Ok(Self {
             config,
@@ -36,12 +27,10 @@ impl TrackLoader {
         let stream_url = self.config.stream_url(track_id);
         info!("Загрузка аудиопотока с: {}", stream_url);
 
-        let mut request = self.http_client.get(&stream_url);
-        if !self.config.auth_token.is_empty() {
-            request = request.header("Authorization", format!("Bearer {}", self.config.auth_token));
-        }
-
-        let response = request.send().await
+        let response = self.config
+            .apply_auth(self.http_client.get(&stream_url))
+            .send()
+            .await
             .with_context(|| format!("Не удалось отправить запрос к {}", stream_url))?;
 
         if !response.status().is_success() {
@@ -57,15 +46,14 @@ impl TrackLoader {
 
     /// Загрузка аудиопотока предпрослушивания кандидата по HTTP
     pub async fn download_candidate_preview(&self, candidate_id: &str) -> Result<bytes::Bytes> {
-        let preview_url = format!("{}/api/tracks/candidates/preview", self.config.server_url.trim_end_matches('/'));
+        let preview_url = self.config.endpoint_url("/api/tracks/candidates/preview");
         info!("Загрузка превью трека-кандидата с: {} (ID: {})", preview_url, candidate_id);
 
-        let mut request = self.http_client.get(&preview_url).query(&[("candidate_id", candidate_id)]);
-        if !self.config.auth_token.is_empty() {
-            request = request.header("Authorization", format!("Bearer {}", self.config.auth_token));
-        }
-
-        let response = request.send().await
+        let response = self.config
+            .authorized_get(&self.http_client, "/api/tracks/candidates/preview")
+            .query(&[("candidate_id", candidate_id)])
+            .send()
+            .await
             .with_context(|| format!("Не удалось отправить запрос к {}", preview_url))?;
 
         if !response.status().is_success() {
@@ -81,13 +69,11 @@ impl TrackLoader {
 
     /// Запрос списка треков с сервера при отсутствии локальной очереди
     pub async fn fetch_server_tracks(&self) -> Result<Vec<TrackMeta>> {
-        let tracks_url = format!("{}/api/tracks?limit=50", self.config.server_url.trim_end_matches('/'));
-        let mut request = self.http_client.get(&tracks_url);
-        if !self.config.auth_token.is_empty() {
-            request = request.header("Authorization", format!("Bearer {}", self.config.auth_token));
-        }
-
-        let response = request.send().await
+        let tracks_url = self.config.endpoint_url("/api/tracks?limit=50");
+        let response = self.config
+            .authorized_get(&self.http_client, "/api/tracks?limit=50")
+            .send()
+            .await
             .with_context(|| format!("Не удалось запросить список треков с {}", tracks_url))?;
 
         if response.status().is_success() {
@@ -106,26 +92,21 @@ impl TrackLoader {
         recent_ids: &[i64],
         mood: &str,
     ) -> Result<TrackMeta> {
-        let mut url = format!(
-            "{}/api/stream/next?mood={}&discovery_ratio=0.2",
-            self.config.server_url.trim_end_matches('/'),
-            mood
-        );
+        let mut path = format!("/api/stream/next?mood={}&discovery_ratio=0.2", mood);
         if let Some(id) = current_track_id {
-            url.push_str(&format!("&current_track_id={}", id));
+            path.push_str(&format!("&current_track_id={}", id));
         }
         if !recent_ids.is_empty() {
             let ids_str = recent_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
-            url.push_str(&format!("&recent_ids={}", ids_str));
+            path.push_str(&format!("&recent_ids={}", ids_str));
         }
 
+        let url = self.config.endpoint_url(&path);
         info!("Запрос трека Потока с: {}", url);
-        let mut request = self.http_client.get(&url);
-        if !self.config.auth_token.is_empty() {
-            request = request.header("Authorization", format!("Bearer {}", self.config.auth_token));
-        }
-
-        let response = request.send().await
+        let response = self.config
+            .authorized_get(&self.http_client, &path)
+            .send()
+            .await
             .with_context(|| format!("Не удалось отправить запрос к {}", url))?;
 
         if !response.status().is_success() {
@@ -140,23 +121,18 @@ impl TrackLoader {
 
     /// Запрос случайных треков со всего сервера (Server-side Shuffle)
     pub async fn fetch_shuffled_tracks(&self, limit: usize, exclude_ids: &[i64]) -> Result<Vec<TrackMeta>> {
-        let mut url = format!(
-            "{}/api/tracks/shuffle?limit={}",
-            self.config.server_url.trim_end_matches('/'),
-            limit
-        );
+        let mut path = format!("/api/tracks/shuffle?limit={}", limit);
         if !exclude_ids.is_empty() {
             let ids_str = exclude_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
-            url.push_str(&format!("&exclude_ids={}", ids_str));
+            path.push_str(&format!("&exclude_ids={}", ids_str));
         }
 
+        let url = self.config.endpoint_url(&path);
         info!("Запрос случайных треков со всего сервера: {}", url);
-        let mut request = self.http_client.get(&url);
-        if !self.config.auth_token.is_empty() {
-            request = request.header("Authorization", format!("Bearer {}", self.config.auth_token));
-        }
-
-        let response = request.send().await
+        let response = self.config
+            .authorized_get(&self.http_client, &path)
+            .send()
+            .await
             .with_context(|| format!("Не удалось запросить случайные треки с {}", url))?;
 
         if response.status().is_success() {

@@ -132,21 +132,13 @@ async fn main() -> Result<()> {
         }
         Commands::Status => {
             println!("📡 Проверка подключения к Sentinel Music Server...");
-            println!("Сервер: {}", config.server_url);
-            println!("Имя устройства: {}", config.device_name);
-            println!("ID устройства: {}", config.device_id);
+            config.print_status_summary();
 
-            let mut client_builder = reqwest::Client::builder();
-            if config.allow_insecure_ssl {
-                client_builder = client_builder
-                    .danger_accept_invalid_certs(true)
-                    .danger_accept_invalid_hostnames(true);
-            }
-            let client = client_builder
-                .build()
+            let client = config
+                .build_http_client(Some(Duration::from_secs(5)))
                 .unwrap_or_else(|_| reqwest::Client::new());
-            let health_url = format!("{}/api/system/version", config.server_url.trim_end_matches('/'));
-            match client.get(&health_url).timeout(Duration::from_secs(5)).send().await {
+            let health_url = config.endpoint_url("/api/system/version");
+            match client.get(&health_url).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     println!("✅ Сервер доступен и отвечает (HTTP {})", resp.status());
                 }
@@ -247,7 +239,7 @@ async fn run_daemon(
     quiet: bool,
 ) -> Result<()> {
     info!("Запуск демона Sentinel Station v{} (ALSA Native)", env!("CARGO_PKG_VERSION"));
-    info!("Имя устройства в Sentinel Connect: '{}'", config.device_name);
+    info!("Идентификатор в Sentinel Connect: {}", config.describe_identity());
     info!("Аудиовыход: '{}'", config.audio_device);
 
     let (cmd_tx, mut incoming_cmd_rx) = mpsc::channel::<PlayerCommand>(64);
@@ -391,11 +383,7 @@ async fn run_daemon(
 async fn run_tui_mode(config: Arc<StationConfig>) -> Result<()> {
     // В режиме TUI подключаемся как отдельное удаленное устройство-контроллер (remote),
     // чтобы не конфликтовать с работающим фоновым демоном плеера и не занимать ALSA.
-    let mut tui_cfg = (*config).clone();
-    tui_cfg.device_id = format!("{}-tui", config.device_id);
-    tui_cfg.device_name = format!("{} (TUI)", config.device_name);
-    tui_cfg.device_type = "remote".to_string();
-    let tui_config = Arc::new(tui_cfg);
+    let tui_config = Arc::new(config.as_tui_remote_config());
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<PlayerCommand>(64);
     let (state_tx, state_rx) = watch::channel(PlayerState::default());
@@ -415,20 +403,11 @@ async fn run_tui_mode(config: Arc<StationConfig>) -> Result<()> {
     });
 
     // Фоновая пересылка команд TUI через REST API целевой колонке
-    let mut http_client_builder = reqwest::Client::builder();
-    if config.allow_insecure_ssl {
-        http_client_builder = http_client_builder
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_hostnames(true);
-    }
-    let http_client = http_client_builder
-        .build()
+    let http_client = config
+        .build_http_client(None)
         .unwrap_or_else(|_| reqwest::Client::new());
-    let target_device_id = config.device_id.clone();
-    let server_url = config.server_url.clone();
-    let auth_token = config.auth_token.clone();
+    let command_config = config.clone();
     tokio::spawn(async move {
-        let command_endpoint = format!("{}/api/remote/command", server_url.trim_end_matches('/'));
         while let Some(cmd) = cmd_rx.recv().await {
             let (cmd_str, payload) = match cmd {
                 PlayerCommand::TogglePlay => ("TOGGLE_PLAY", serde_json::json!({})),
@@ -449,16 +428,10 @@ async fn run_tui_mode(config: Arc<StationConfig>) -> Result<()> {
                 PlayerCommand::Duck { ducked } => ("DUCK", serde_json::json!({ "ducked": ducked })),
             };
 
-            let mut req = http_client.post(&command_endpoint)
-                .json(&serde_json::json!({
-                    "target_device_id": target_device_id,
-                    "command": cmd_str,
-                    "payload": payload,
-                }));
-            if !auth_token.is_empty() {
-                req = req.header("Authorization", format!("Bearer {}", auth_token));
-            }
-            let _ = req.send().await;
+            let _ = command_config
+                .remote_command_request(&http_client, cmd_str, payload)
+                .send()
+                .await;
         }
     });
 

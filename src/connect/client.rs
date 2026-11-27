@@ -101,7 +101,7 @@ impl ConnectClient {
         let max_delay = Duration::from_secs(30);
 
         loop {
-            info!("Подключение к Sentinel Connect по адресу: {}", self.config.server_url);
+            info!("Подключение к Sentinel Connect по адресу: {}", self.config.endpoint_url(""));
             match self.connect_and_process().await {
                 Ok(_) => {
                     info!("Соединение с Sentinel Connect закрыто штатно.");
@@ -249,7 +249,7 @@ impl ConnectClient {
                 if let Some(ref tx) = self.remote_state_tx {
                     for dev in &devices {
                         let dev_id = dev.get("id").or_else(|| dev.get("device_id")).and_then(|v| v.as_str());
-                        if dev_id != Some(&self.config.device_id) {
+                        if !self.config.is_same_device(dev_id) {
                             let state_val = dev.get("state").unwrap_or(dev);
                             if let Ok(st) = serde_json::from_value::<PlayerState>(state_val.clone()) {
                                 let _ = tx.send(st);

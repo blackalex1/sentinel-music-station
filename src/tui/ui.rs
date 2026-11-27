@@ -146,15 +146,16 @@ impl TuiApp {
         } else {
             ("🔴 ОФЛАЙН (Reconnecting...)", Color::Red)
         };
+        let (device_name, server_url) = self.config.tui_header_labels();
 
         let header_text = vec![Line::from(vec![
             Span::styled(" 📡 SENTINEL STATION ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Span::raw(" | Колонка: "),
-            Span::styled(&self.config.device_name, Style::default().fg(Color::Yellow)),
+            Span::styled(device_name, Style::default().fg(Color::Yellow)),
             Span::raw(" | Статус: "),
             Span::styled(status_text, Style::default().fg(status_color).add_modifier(Modifier::BOLD)),
             Span::raw(" | Сервер: "),
-            Span::styled(&self.config.server_url, Style::default().fg(Color::DarkGray)),
+            Span::styled(server_url, Style::default().fg(Color::DarkGray)),
         ])];
 
         let p = Paragraph::new(header_text)
@@ -241,10 +242,11 @@ impl TuiApp {
             return;
         }
 
+        let (device_name, _) = self.config.tui_header_labels();
         let lines = if is_playing && !bands.is_empty() {
             render_spectrum_lines(bands, inner.height as usize, inner.width as usize)
         } else {
-            render_standby_lines(inner.height as usize, inner.width as usize, &self.config.device_name)
+            render_standby_lines(inner.height as usize, inner.width as usize, device_name)
         };
 
         let paragraph = Paragraph::new(lines).alignment(Alignment::Center);

@@ -1,11 +1,11 @@
-use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info};
 
+use crate::audio::decoder::AudioStreamDecoder;
 use crate::audio::loader::TrackLoader;
 use crate::audio::queue::PlaybackQueue;
 use crate::audio::routing::{load_persisted_volume, save_persisted_volume, set_hardware_volume, sync_hardware_routing};
@@ -147,7 +147,7 @@ impl AudioPlayer {
 
                             // Мгновенное оповещение о выбранном треке в сеть и на LED-экран (до скачивания потока)
                             let resolved_cover = cover_url.or_else(|| if track_id > 0 {
-                                Some(format!("{}/api/covers/{}", self.config.server_url.trim_end_matches('/'), track_id))
+                                Some(self.config.cover_url(track_id))
                             } else {
                                 None
                             });
@@ -535,12 +535,20 @@ impl AudioPlayer {
                                     state.queue = self.queue.tracks();
                                     let _ = self.state_tx.send(state);
 
-                                    if let Ok(()) = self.load_and_play_meta(&next_track).await {
-                                        track_started_at = Some(Instant::now());
-                                        accumulated_position = Duration::ZERO;
-                                        let mut state = self.state_tx.borrow().clone();
-                                        state.is_playing = true;
-                                        let _ = self.state_tx.send(state);
+                                    match self.load_and_play_meta(&next_track).await {
+                                        Ok(()) => {
+                                            track_started_at = Some(Instant::now());
+                                            accumulated_position = Duration::ZERO;
+                                            let mut state = self.state_tx.borrow().clone();
+                                            state.is_playing = true;
+                                            let _ = self.state_tx.send(state);
+                                        }
+                                        Err(e) => {
+                                            error!("❌ Ошибка воспроизведения следующего трека #{} ('{}'): {:#}", next_track.id, next_track.title, e);
+                                            let mut state = self.state_tx.borrow().clone();
+                                            state.is_playing = false;
+                                            let _ = self.state_tx.send(state);
+                                        }
                                     }
                                 }
                             }
@@ -564,12 +572,20 @@ impl AudioPlayer {
                                 state.queue = self.queue.tracks();
                                 let _ = self.state_tx.send(state);
 
-                                if let Ok(()) = self.load_and_play_meta(&prev_track).await {
-                                    track_started_at = Some(Instant::now());
-                                    accumulated_position = Duration::ZERO;
-                                    let mut state = self.state_tx.borrow().clone();
-                                    state.is_playing = true;
-                                    let _ = self.state_tx.send(state);
+                                match self.load_and_play_meta(&prev_track).await {
+                                    Ok(()) => {
+                                        track_started_at = Some(Instant::now());
+                                        accumulated_position = Duration::ZERO;
+                                        let mut state = self.state_tx.borrow().clone();
+                                        state.is_playing = true;
+                                        let _ = self.state_tx.send(state);
+                                    }
+                                    Err(e) => {
+                                        error!("❌ Ошибка воспроизведения предыдущего трека #{} ('{}'): {:#}", prev_track.id, prev_track.title, e);
+                                        let mut state = self.state_tx.borrow().clone();
+                                        state.is_playing = false;
+                                        let _ = self.state_tx.send(state);
+                                    }
                                 }
                             }
                         }
@@ -753,9 +769,8 @@ impl AudioPlayer {
         if position_ms > 0 {
             self.seek_and_play(audio_bytes, position_ms, auto_play)
         } else {
-            let cursor = Cursor::new(audio_bytes);
-            let decoder = Decoder::new(cursor)
-                .context("Не удалось декодировать аудиопоток (поддерживаются FLAC, MP3, AAC, WAV)")?;
+            let decoder = AudioStreamDecoder::new(audio_bytes, None)
+                .context("Не удалось декодировать аудиопоток (поддерживаются FLAC, MP3, AAC, M4A, WAV)")?;
 
             // Очищаем буфер визуализатора перед началом нового трека
             if let Ok(mut buf) = self.sample_buffer.lock() {
@@ -852,15 +867,14 @@ impl AudioPlayer {
         sync_hardware_routing(&mut self.jack_state, &self.config.audio_routing);
         self.current_audio_data = Some(audio_bytes.clone());
 
-        let cursor = Cursor::new(audio_bytes);
-        let mut decoder = Decoder::new(cursor)
+        let mut decoder = AudioStreamDecoder::new(audio_bytes, None)
             .context("Не удалось декодировать аудиопоток для перемотки")?;
 
         let seek_duration = Duration::from_millis(position_ms);
 
         // 1. Пробуем быстрый нативный try_seek через контейнер / Symphonia
         if let Err(e) = decoder.try_seek(seek_duration) {
-            tracing::debug!("Decoder::try_seek вернул ({:?}), выполняем перемотку пропуском сэмплов...", e);
+            tracing::debug!("AudioStreamDecoder::try_seek вернул ({:?}), выполняем перемотку пропуском сэмплов...", e);
             let sample_rate = decoder.sample_rate();
             let channels = decoder.channels();
             let samples_to_skip = (position_ms as u64 * sample_rate as u64 * channels as u64) / 1000;
