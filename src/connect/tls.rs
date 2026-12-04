@@ -35,7 +35,8 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in padded.chunks_exact(64) {
+    for block_start in (0..padded.len()).step_by(64) {
+        let block = &padded[block_start..block_start + 64];
         let mut w = [0u32; 64];
         for (i, word) in w[..16].iter_mut().enumerate() {
             let off = i * 4;
@@ -128,7 +129,8 @@ fn decode_base64_block(input: &str) -> Result<Vec<u8>> {
     }
 
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.chunks_exact(4) {
+    for idx in (0..bytes.len()).step_by(4) {
+        let chunk = &bytes[idx..idx + 4];
         let a = val(chunk[0]).ok_or_else(|| anyhow::anyhow!("Некорректный символ base64"))?;
         let b = val(chunk[1]).ok_or_else(|| anyhow::anyhow!("Некорректный символ base64"))?;
         let pad2 = chunk[2] == b'=';

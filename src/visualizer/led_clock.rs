@@ -90,24 +90,17 @@ impl DisplayFrame {
     /// Текстовая надпись длиной до 4 символов (например " OFF", "  ON", "SENT")
     pub fn text(s: &str) -> Self {
         let mut frame = Self::default();
-        let chars: Vec<char> = s.chars().collect();
-        for i in 0..4 {
-            if i < chars.len() {
-                frame.digits[i] = char_to_segments(chars[i]);
-            }
+        for (slot, ch) in frame.digits.iter_mut().zip(s.chars()) {
+            *slot = char_to_segments(ch);
         }
         frame
     }
 
     /// Бегущая строка: окно из 4 символов со смещением `window`
     pub fn marquee(full_text: &str, window: usize) -> Self {
-        let chars: Vec<char> = full_text.chars().collect();
         let mut frame = Self::default();
-        for i in 0..4 {
-            let char_idx = window + i;
-            if char_idx < chars.len() {
-                frame.digits[i] = char_to_segments(chars[char_idx]);
-            }
+        for (slot, ch) in frame.digits.iter_mut().zip(full_text.chars().skip(window)) {
+            *slot = char_to_segments(ch);
         }
         frame
     }

@@ -400,7 +400,8 @@ async fn run_daemon(
             #[cfg(unix)]
             if let Some(ref mut sig) = sigterm {
                 sig.recv().await;
-                return;
+            } else {
+                std::future::pending::<()>().await;
             }
             #[cfg(not(unix))]
             std::future::pending::<()>().await;

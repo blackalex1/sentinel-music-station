@@ -116,15 +116,8 @@ fn spawn_log_tail_worker(
 
 #[cfg(unix)]
 fn get_file_ino(file: &File) -> Option<u64> {
-    use std::os::unix::io::AsRawFd;
-    let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
-    let res = unsafe { libc::fstat(file.as_raw_fd(), stat_buf.as_mut_ptr()) };
-    if res == 0 {
-        let s = unsafe { stat_buf.assume_init() };
-        Some(s.st_ino as u64)
-    } else {
-        None
-    }
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|m| m.ino())
 }
 
 #[cfg(not(unix))]
@@ -134,17 +127,8 @@ fn get_file_ino(_file: &File) -> Option<u64> {
 
 #[cfg(unix)]
 fn get_path_stat(path: &std::path::Path) -> Option<(u64, u64)> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
-    let res = unsafe { libc::stat(c_path.as_ptr(), stat_buf.as_mut_ptr()) };
-    if res == 0 {
-        let s = unsafe { stat_buf.assume_init() };
-        Some((s.st_ino as u64, s.st_size as u64))
-    } else {
-        None
-    }
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.ino(), m.size()))
 }
 
 #[cfg(not(unix))]
