@@ -1,7 +1,28 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tracing::info;
 
 const PRIMARY_STATE_PATH: &str = "/data/opt/sentinel-station/volume.state";
 const FALLBACK_STATE_PATH: &str = "volume.state";
+
+static HAS_HARDWARE_MIXER: AtomicBool = AtomicBool::new(false);
+static ROUTING_SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Возвращает true, если на устройстве доступен аппаратный ALSA микшер MasterHW.
+pub fn has_hardware_mixer() -> bool {
+    HAS_HARDWARE_MIXER.load(Ordering::Relaxed)
+}
+
+/// Проверяет наличие аппаратного ALSA микшера MasterHW (синхронно).
+pub fn probe_hardware_mixer() -> bool {
+    let available = std::process::Command::new("amixer")
+        .args(["-c", "0", "sget", "MasterHW"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    HAS_HARDWARE_MIXER.store(available, Ordering::Relaxed);
+    available
+}
 
 /// Загружает сохраненную громкость из файла состояния на диске
 pub fn load_persisted_volume() -> Option<f32> {
@@ -95,6 +116,31 @@ pub fn sync_hardware_routing(last_state: &mut Option<bool>, routing_mode: &str) 
     }
 }
 
+/// Запускает синхронизацию маршрутизации звука в отдельном блокирующем потоке без торможения tokio.
+pub fn spawn_sync_hardware_routing(last_state: Arc<Mutex<Option<bool>>>, routing_mode: String) {
+    if ROUTING_SYNC_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let task = move || {
+        let mut guard = match last_state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        sync_hardware_routing(&mut guard, &routing_mode);
+        ROUTING_SYNC_IN_FLIGHT.store(false, Ordering::Release);
+    };
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(task);
+    } else {
+        task();
+    }
+}
+
 /// Устанавливает громкость через аппаратный супервайзер hardvold:
 /// hardvold транслирует значение MasterHW в физические усилители SPK Master и AUX DAC с точными кривыми dB
 pub fn set_hardware_volume(volume: f32) {
@@ -102,12 +148,17 @@ pub fn set_hardware_volume(volume: f32) {
     let pct_str = format!("{}%", percent);
 
     let apply_mixers = move || {
-        let _ = std::process::Command::new("amixer")
+        let hw_ok = std::process::Command::new("amixer")
             .args(["-c", "0", "sset", "MasterHW", &pct_str])
-            .output();
-        let _ = std::process::Command::new("amixer")
-            .args(["-c", "0", "sset", "Master", "100%"])
-            .output();
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        HAS_HARDWARE_MIXER.store(hw_ok, Ordering::Relaxed);
+        if hw_ok {
+            let _ = std::process::Command::new("amixer")
+                .args(["-c", "0", "sset", "Master", "100%"])
+                .output();
+        }
     };
 
     if tokio::runtime::Handle::try_current().is_ok() {

@@ -31,7 +31,7 @@ use visualizer::{DisplayCommand, DisplayManager, EqualizerMode};
 )]
 struct Cli {
     /// Путь к файлу конфигурации (по умолчанию: ./config.toml или /data/opt/sentinel-station/config.toml)
-    #[arg(short, long, value_name = "FILE")]
+    #[arg(short, long, value_name = "FILE", global = true)]
     config: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -65,14 +65,34 @@ enum Commands {
 
 /// Очищает зависшие System V IPC семафоры и сегменты разделяемой памяти ALSA dmix (ipc_key 1024),
 /// которые могут остаться после аварийной остановки предыдущего процесса
+#[cfg(unix)]
 fn cleanup_stale_alsa_ipc() {
-    let _ = std::process::Command::new("sh")
-        .args([
-            "-c",
-            "for s in $(ipcs -s 2>/dev/null | awk '$1==\"0x00000400\"{print $2}'); do ipcrm -s $s 2>/dev/null; done; for m in $(ipcs -m 2>/dev/null | awk '$1==\"0x00000400\"||$1==\"0x00000401\"{print $2}'); do ipcrm -m $m 2>/dev/null; done",
-        ])
-        .output();
+    if let Ok(out) = std::process::Command::new("ipcs").arg("-s").output() {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut cols = line.split_whitespace();
+            if cols.next() == Some("0x00000400") {
+                if let Some(semid) = cols.next() {
+                    let _ = std::process::Command::new("ipcrm").args(["-s", semid]).output();
+                }
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("ipcs").arg("-m").output() {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut cols = line.split_whitespace();
+            if let Some(key) = cols.next() {
+                if key == "0x00000400" || key == "0x00000401" {
+                    if let Some(shmid) = cols.next() {
+                        let _ = std::process::Command::new("ipcrm").args(["-m", shmid]).output();
+                    }
+                }
+            }
+        }
+    }
 }
+
+#[cfg(not(unix))]
+fn cleanup_stale_alsa_ipc() {}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -138,7 +158,7 @@ async fn main() -> Result<()> {
                 .build_http_client(Some(Duration::from_secs(5)))
                 .unwrap_or_else(|_| reqwest::Client::new());
             let health_url = config.endpoint_url("/api/system/version");
-            match client.get(&health_url).send().await {
+            match config.apply_auth(client.get(&health_url)).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     println!("✅ Сервер доступен и отвечает (HTTP {})", resp.status());
                 }
@@ -157,8 +177,10 @@ async fn main() -> Result<()> {
 
             let (cmd_tx, cmd_rx) = mpsc::channel(32);
             let initial_volume = audio::routing::load_persisted_volume().unwrap_or(config.initial_volume);
-            let mut initial_state = PlayerState::default();
-            initial_state.volume = initial_volume;
+            let initial_state = PlayerState {
+                volume: initial_volume,
+                ..Default::default()
+            };
             let (state_tx, mut state_rx) = watch::channel(initial_state);
             let sample_buffer = Arc::new(Mutex::new(Vec::with_capacity(4096)));
 
@@ -171,6 +193,7 @@ async fn main() -> Result<()> {
                 let (_, is_active_rx) = watch::channel(true);
                 let track_style = TrackAnimStyle::from_str_opt(&config.track_animation_style);
                 let eq_mode = EqualizerMode::from_str_opt(&config.equalizer_mode);
+                let led_matrix_path = config.led_matrix_path.clone();
                 tokio::spawn(async move {
                     let display_mgr = DisplayManager::new(
                         sample_buf_clone,
@@ -181,7 +204,8 @@ async fn main() -> Result<()> {
                         is_active_rx,
                         track_style,
                         eq_mode,
-                    );
+                    )
+                    .with_led_matrix_path(led_matrix_path);
                     display_mgr.run_loop().await;
                 });
             }
@@ -245,8 +269,10 @@ async fn run_daemon(
     let (cmd_tx, mut incoming_cmd_rx) = mpsc::channel::<PlayerCommand>(64);
     let (player_cmd_tx, player_cmd_rx) = mpsc::channel(64);
     let initial_volume = audio::routing::load_persisted_volume().unwrap_or(config.initial_volume);
-    let mut initial_state = PlayerState::default();
-    initial_state.volume = initial_volume;
+    let initial_state = PlayerState {
+        volume: initial_volume,
+        ..Default::default()
+    };
     let (state_tx, state_rx) = watch::channel(initial_state);
     let (is_connected_tx, _) = watch::channel(false);
     let (display_tx, display_rx) = mpsc::channel(32);
@@ -257,7 +283,12 @@ async fn run_daemon(
     let display_tx_clone = display_tx.clone();
     tokio::spawn(async move {
         while let Some(cmd) = incoming_cmd_rx.recv().await {
-            if matches!(cmd, PlayerCommand::PlayTrack { .. } | PlayerCommand::Play | PlayerCommand::StartFlow) {
+            if matches!(
+                cmd,
+                PlayerCommand::PlayTrack { auto_play: true, .. }
+                    | PlayerCommand::Play
+                    | PlayerCommand::StartFlow
+            ) {
                 if !*is_active_tx_clone.borrow() {
                     info!("⚡ Удаленная команда запуска трека/Потока: автоматическое пробуждение Sentinel Station!");
                     let _ = is_active_tx_clone.send(true);
@@ -290,6 +321,7 @@ async fn run_daemon(
         let is_active_rx_clone = is_active_rx.clone();
         let track_style = TrackAnimStyle::from_str_opt(&config.track_animation_style);
         let eq_mode = EqualizerMode::from_str_opt(&config.equalizer_mode);
+        let led_matrix_path = config.led_matrix_path.clone();
         tokio::spawn(async move {
             let display_mgr = DisplayManager::new(
                 sample_buf_clone,
@@ -300,7 +332,8 @@ async fn run_daemon(
                 is_active_rx_clone,
                 track_style,
                 eq_mode,
-            );
+            )
+            .with_led_matrix_path(led_matrix_path);
             display_mgr.run_loop().await;
         });
 
@@ -388,25 +421,29 @@ async fn run_tui_mode(config: Arc<StationConfig>) -> Result<()> {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<PlayerCommand>(64);
     let (state_tx, state_rx) = watch::channel(PlayerState::default());
     let (is_connected_tx, is_connected_rx) = watch::channel(false);
+    let (outbound_ws_cmd_tx, outbound_ws_cmd_rx) = mpsc::channel::<(String, serde_json::Value)>(64);
     let sample_buffer = Arc::new(Mutex::new(Vec::with_capacity(4096)));
 
-    // Клиент Sentinel Connect в режиме remote с приемом состояния основной колонки
+    // Клиент Sentinel Connect в режиме remote с приемом состояния основной колонки и отправкой команд по активному WS
     let mut client = ConnectClient::new(
         tui_config.clone(),
         cmd_tx.clone(),
         state_rx.clone(),
         is_connected_tx,
-    ).with_remote_state_tx(state_tx);
+    )
+    .with_remote_state_tx(state_tx)
+    .with_outbound_cmd_rx(outbound_ws_cmd_rx);
 
     tokio::spawn(async move {
         client.run_supervisor().await;
     });
 
-    // Фоновая пересылка команд TUI через REST API целевой колонке
+    // Пересылка команд TUI: приоритетно через активный WebSocket, с REST fallback при оффлайне WS
     let http_client = config
         .build_http_client(None)
         .unwrap_or_else(|_| reqwest::Client::new());
     let command_config = config.clone();
+    let is_connected_for_cmd = is_connected_rx.clone();
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             let (cmd_str, payload) = match cmd {
@@ -417,21 +454,36 @@ async fn run_tui_mode(config: Arc<StationConfig>) -> Result<()> {
                 PlayerCommand::Next => ("NEXT", serde_json::json!({})),
                 PlayerCommand::Prev => ("PREV", serde_json::json!({})),
                 PlayerCommand::SetVolume { volume } => ("SET_VOLUME", serde_json::json!({ "volume": volume })),
+                PlayerCommand::SetMute { muted } => ("MUTE", match muted {
+                    Some(m) => serde_json::json!({ "muted": m }),
+                    None => serde_json::json!({}),
+                }),
                 PlayerCommand::Seek { position_ms } => ("SEEK", serde_json::json!({ "position_ms": position_ms })),
                 PlayerCommand::ToggleShuffle => ("SHUFFLE", serde_json::json!({})),
                 PlayerCommand::SetShuffle { enabled } => ("SHUFFLE", serde_json::json!({ "enabled": enabled })),
                 PlayerCommand::SetRepeat { mode } => ("REPEAT", serde_json::json!({ "mode": mode })),
+                PlayerCommand::NextRepeat => ("REPEAT", serde_json::json!({})),
                 PlayerCommand::PlayTrack { track_id, .. } => ("PLAY_TRACK", serde_json::json!({ "track_id": track_id })),
                 PlayerCommand::SetQueue { queue, track_id } => ("SET_QUEUE", serde_json::json!({ "queue": queue, "track_id": track_id })),
                 PlayerCommand::SetReaction { track_id, is_liked, is_disliked } => ("SET_REACTION", serde_json::json!({ "track_id": track_id, "is_liked": is_liked, "is_disliked": is_disliked })),
+                PlayerCommand::SetEqualizer { raw } => ("SET_EQUALIZER", raw),
+                PlayerCommand::SetLimiter { mode } => ("SET_LIMITER", serde_json::json!({ "mode": mode })),
                 PlayerCommand::StartFlow => ("START_FLOW", serde_json::json!({})),
                 PlayerCommand::Duck { ducked } => ("DUCK", serde_json::json!({ "ducked": ducked })),
             };
 
-            let _ = command_config
-                .remote_command_request(&http_client, cmd_str, payload)
-                .send()
-                .await;
+            let sent_via_ws = *is_connected_for_cmd.borrow()
+                && outbound_ws_cmd_tx
+                    .send((cmd_str.to_string(), payload.clone()))
+                    .await
+                    .is_ok();
+
+            if !sent_via_ws {
+                let _ = command_config
+                    .remote_command_request(&http_client, cmd_str, payload)
+                    .send()
+                    .await;
+            }
         }
     });
 

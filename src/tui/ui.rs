@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use anyhow::Result;
@@ -15,6 +16,28 @@ use tokio::sync::{mpsc, watch};
 use crate::config::StationConfig;
 use crate::connect::protocol::{PlayerCommand, PlayerState};
 use crate::visualizer::{render_spectrum_lines, render_standby_lines, SpectrumAnalyzer};
+
+fn spawn_terminal_key_reader(stop_flag: Arc<AtomicBool>) -> mpsc::Receiver<KeyCode> {
+    let (key_tx, key_rx) = mpsc::channel::<KeyCode>(32);
+    tokio::task::spawn_blocking(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match event::poll(Duration::from_millis(100)) {
+                Ok(true) => match event::read() {
+                    Ok(Event::Key(key)) => {
+                        if key_tx.blocking_send(key.code).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    key_rx
+}
 
 pub struct TuiApp {
     config: Arc<StationConfig>,
@@ -45,41 +68,44 @@ impl TuiApp {
         }
     }
 
-    /// Запуск цикла отрисовки TUI и обработки клавиш
+    /// Запуск цикла отрисовки TUI и неблокирующей обработки клавиш
     pub async fn run<B>(&mut self, terminal: &mut Terminal<B>) -> Result<()>
     where
         B: Backend,
         B::Error: std::fmt::Display,
     {
-        let mut last_draw = std::time::Instant::now();
-        let frame_duration = Duration::from_millis(33); // ~30 FPS
+        let mut draw_ticker = tokio::time::interval(Duration::from_millis(33)); // ~30 FPS
+        let input_stop = Arc::new(AtomicBool::new(false));
+        let mut key_rx = spawn_terminal_key_reader(input_stop.clone());
 
         loop {
-            let samples = if let Ok(buf) = self.sample_buffer.lock() {
-                buf.clone()
-            } else {
-                Vec::new()
-            };
+            tokio::select! {
+                _ = draw_ticker.tick() => {
+                    let samples = if let Ok(buf) = self.sample_buffer.lock() {
+                        buf.clone()
+                    } else {
+                        Vec::new()
+                    };
 
-            let state = self.state_rx.borrow().clone();
-            let bands = if !samples.is_empty() {
-                self.spectrum_analyzer.compute(&samples)
-            } else if state.is_playing {
-                self.generate_live_bands(state.position_ms, 24)
-            } else {
-                Vec::new()
-            };
+                    let state = self.state_rx.borrow().clone();
+                    let bands = if !samples.is_empty() {
+                        self.spectrum_analyzer.compute(&samples)
+                    } else if state.is_playing {
+                        self.generate_live_bands(state.position_ms, 24)
+                    } else {
+                        Vec::new()
+                    };
 
-            terminal.draw(|f| {
-                self.draw(f, &bands);
-            }).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    terminal.draw(|f| {
+                        self.draw(f, &bands);
+                    }).map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
 
-            // Обработка ввода с клавиатуры с таймаутом
-            let elapsed = last_draw.elapsed();
-            let timeout = frame_duration.saturating_sub(elapsed);
-            if event::poll(timeout)? {
-                if let Event::Key(key) = event::read()? {
-                    match key.code {
+                maybe_key = key_rx.recv() => {
+                    let Some(key_code) = maybe_key else {
+                        break;
+                    };
+                    match key_code {
                         KeyCode::Char('q') | KeyCode::Esc => {
                             break;
                         }
@@ -103,9 +129,7 @@ impl TuiApp {
                             let _ = self.command_tx.send(PlayerCommand::SetVolume { volume: new_vol }).await;
                         }
                         KeyCode::Char('m') => {
-                            let current_vol = self.state_rx.borrow().volume;
-                            let new_vol = if current_vol > 0.0 { 0.0 } else { 0.7 };
-                            let _ = self.command_tx.send(PlayerCommand::SetVolume { volume: new_vol }).await;
+                            let _ = self.command_tx.send(PlayerCommand::SetMute { muted: None }).await;
                         }
                         KeyCode::Char('f') => {
                             let _ = self.command_tx.send(PlayerCommand::StartFlow).await;
@@ -114,10 +138,9 @@ impl TuiApp {
                     }
                 }
             }
-
-            last_draw = std::time::Instant::now();
         }
 
+        input_stop.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -214,9 +237,13 @@ impl TuiApp {
             .label(format!("{} / {}", pos_str, dur_str));
         f.render_widget(gauge, player_chunks[1]);
 
+        let mute_badge = if state.is_muted { " (MUTE)" } else { "" };
         let meta_line = Paragraph::new(vec![
             Line::from(vec![
-                Span::raw(format!("  🔊 Громкость: {}%  |  ALSA: {}", volume_percent, self.config.audio_device)),
+                Span::raw(format!(
+                    "  🔊 Громкость: {}%{}  |  Аудиовыход: {}",
+                    volume_percent, mute_badge, self.config.audio_device
+                )),
             ])
         ]);
         f.render_widget(meta_line, player_chunks[2]);

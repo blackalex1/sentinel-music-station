@@ -192,17 +192,34 @@ impl PlaybackQueue {
     }
 
     /// Переход к следующему треку (с циклическим возвратом в начало)
-    pub fn next(&mut self) -> Option<TrackMeta> {
+    /// Переход к следующему треку с учетом флага цикличности (wrap = false останавливается в конце очереди)
+    pub fn next_with_repeat(&mut self, wrap: bool) -> Option<TrackMeta> {
         if self.tracks.is_empty() {
             return None;
         }
         if self.order.len() != self.tracks.len() {
             self.order = (0..self.tracks.len()).collect();
         }
+        if self.order.is_empty() {
+            return None;
+        }
 
-        self.current_index = (self.current_index + 1) % self.order.len();
-        let real_idx = self.order[self.current_index];
-        self.tracks.get(real_idx).cloned()
+        if self.current_index + 1 < self.order.len() {
+            self.current_index += 1;
+            let real_idx = self.order[self.current_index];
+            self.tracks.get(real_idx).cloned()
+        } else if wrap {
+            self.current_index = 0;
+            let real_idx = self.order[0];
+            self.tracks.get(real_idx).cloned()
+        } else {
+            None
+        }
+    }
+
+    /// Переход к следующему треку (циклически по умолчанию)
+    pub fn next(&mut self) -> Option<TrackMeta> {
+        self.next_with_repeat(true)
     }
 
     /// Переход к предыдущему треку (с сохранением истории и без случайных прыжков в конец)
@@ -258,6 +275,23 @@ impl PlaybackQueue {
     /// Получение копии текущего списка треков
     pub fn tracks(&self) -> Vec<TrackMeta> {
         self.tracks.clone()
+    }
+
+    /// Получение списка треков в фактическом порядке воспроизведения (учитывая Shuffle)
+    pub fn ordered_tracks(&self) -> Vec<TrackMeta> {
+        if self.order.len() == self.tracks.len() {
+            self.order
+                .iter()
+                .filter_map(|&idx| self.tracks.get(idx).cloned())
+                .collect()
+        } else {
+            self.tracks.clone()
+        }
+    }
+
+    /// Индекс активного трека в порядке воспроизведения
+    pub fn current_order_index(&self) -> usize {
+        self.current_index.min(self.order.len().saturating_sub(1))
     }
 
     /// Количество оставшихся треков в очереди после текущей позиции
@@ -422,5 +456,20 @@ mod tests {
         // Prev should return track 2, then track 1
         assert_eq!(queue.prev().unwrap().id, 2);
         assert_eq!(queue.prev().unwrap().id, 1);
+    }
+
+    #[test]
+    fn test_next_with_repeat_off_stops_at_end_and_ordered_tracks() {
+        let mut queue = PlaybackQueue::new();
+        let tracks: Vec<TrackMeta> = (1..=3).map(|i| make_test_track(i, &format!("Track {}", i))).collect();
+        queue.set_queue(tracks, 1);
+        assert_eq!(queue.current_order_index(), 0);
+        assert_eq!(queue.ordered_tracks().len(), 3);
+
+        assert_eq!(queue.next_with_repeat(false).unwrap().id, 2);
+        assert_eq!(queue.next_with_repeat(false).unwrap().id, 3);
+        assert_eq!(queue.current_order_index(), 2);
+        assert!(queue.next_with_repeat(false).is_none());
+        assert_eq!(queue.next_with_repeat(true).unwrap().id, 1);
     }
 }

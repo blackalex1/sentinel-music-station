@@ -128,6 +128,12 @@ pub struct PlayerState {
     pub is_shuffle: bool,
     #[serde(default)]
     pub queue: Vec<TrackMeta>,
+    #[serde(default)]
+    pub queue_index: usize,
+    #[serde(default)]
+    pub equalizer: Option<serde_json::Value>,
+    #[serde(default)]
+    pub limiter: Option<String>,
 }
 
 impl Default for PlayerState {
@@ -143,6 +149,9 @@ impl Default for PlayerState {
             repeat_mode: "off".to_string(),
             is_shuffle: false,
             queue: Vec::new(),
+            queue_index: 0,
+            equalizer: None,
+            limiter: None,
         }
     }
 }
@@ -152,7 +161,14 @@ impl Default for PlayerState {
 #[serde(tag = "action")]
 pub enum OutgoingMessage {
     #[serde(rename = "state_update")]
-    StateUpdate { state: PlayerState },
+    StateUpdate { state: Box<PlayerState> },
+
+    #[serde(rename = "command")]
+    Command {
+        target_device_id: String,
+        command: String,
+        payload: serde_json::Value,
+    },
 
     #[serde(rename = "ping")]
     Ping,
@@ -216,9 +232,11 @@ pub enum PlayerCommand {
     Prev,
     Seek { position_ms: u64 },
     SetVolume { volume: f32 },
+    SetMute { muted: Option<bool> },
     ToggleShuffle,
     SetShuffle { enabled: bool },
     SetRepeat { mode: String },
+    NextRepeat,
     PlayTrack {
         track_id: i64,
         title: String,
@@ -242,6 +260,48 @@ pub enum PlayerCommand {
         is_liked: bool,
         is_disliked: bool,
     },
+    SetEqualizer {
+        raw: serde_json::Value,
+    },
+    SetLimiter {
+        mode: Option<String>,
+    },
     StartFlow,
     Duck { ducked: bool },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_player_state_and_outgoing_message_serde() {
+        let state = PlayerState {
+            is_playing: true,
+            position_ms: 12345,
+            duration_ms: 180000,
+            volume: 0.65,
+            is_muted: true,
+            repeat_mode: "all".to_string(),
+            is_shuffle: true,
+            queue_index: 2,
+            limiter: Some("soft".to_string()),
+            ..Default::default()
+        };
+        let msg = OutgoingMessage::StateUpdate {
+            state: Box::new(state),
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["action"], "state_update");
+        assert_eq!(json["state"]["is_playing"], true);
+        assert_eq!(json["state"]["queue_index"], 2);
+        assert_eq!(json["state"]["is_muted"], true);
+        assert_eq!(json["state"]["limiter"], "soft");
+
+        let incoming: IncomingMessage = serde_json::from_str(
+            r#"{"type":"command","from_device_id":"web-1","command":"PLAY","payload":{}}"#,
+        )
+        .unwrap();
+        assert!(matches!(incoming, IncomingMessage::Command { .. }));
+    }
 }

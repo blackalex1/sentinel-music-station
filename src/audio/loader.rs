@@ -1,70 +1,177 @@
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use anyhow::{Context, Result};
-use tracing::info;
+use futures_util::StreamExt;
+use tracing::{debug, info, warn};
 
+use crate::audio::decoder::{StreamingAudioSource, StreamingAudioWriter};
 use crate::config::StationConfig;
 use crate::connect::protocol::TrackMeta;
 
+const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn extension_hint_from_content_type(content_type: Option<&str>) -> Option<&'static str> {
+    let ct = content_type?.to_ascii_lowercase();
+    if ct.contains("flac") {
+        Some("flac")
+    } else if ct.contains("mpeg") || ct.contains("mp3") {
+        Some("mp3")
+    } else if ct.contains("mp4") || ct.contains("m4a") || ct.contains("aac") {
+        Some("m4a")
+    } else if ct.contains("ogg") || ct.contains("vorbis") || ct.contains("opus") {
+        Some("ogg")
+    } else if ct.contains("wav") || ct.contains("wave") {
+        Some("wav")
+    } else {
+        None
+    }
+}
+
+/// Открытый прогрессивный поток аудио вместе с фоновой задачей докачки чанков.
+pub struct OpenedAudioStream {
+    pub source: StreamingAudioSource,
+    pub hint_ext: Option<&'static str>,
+    pub pump_task: tokio::task::JoinHandle<()>,
+}
+
 /// Загрузчик аудиопотоков и метаданных треков с сервера Sentinel Music
+#[derive(Clone)]
 pub struct TrackLoader {
     config: Arc<StationConfig>,
     http_client: reqwest::Client,
+    stream_client: reqwest::Client,
 }
 
 impl TrackLoader {
     pub fn new(config: Arc<StationConfig>) -> Result<Self> {
         let http_client = config.build_http_client(Some(Duration::from_secs(30)))?;
+        let stream_client = config.build_http_client(None)?;
 
         Ok(Self {
             config,
             http_client,
+            stream_client,
         })
     }
 
-    /// Загрузка бинарных аудиоданных трека по HTTP
-    pub async fn download_stream(&self, track_id: i64) -> Result<bytes::Bytes> {
-        let stream_url = self.config.stream_url(track_id);
-        info!("Загрузка аудиопотока с: {}", stream_url);
-
-        let response = self.config
-            .apply_auth(self.http_client.get(&stream_url))
+    async fn open_streaming_response(
+        &self,
+        request: reqwest::RequestBuilder,
+        label: &str,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<OpenedAudioStream> {
+        let response = self
+            .config
+            .apply_auth(request)
             .send()
             .await
-            .with_context(|| format!("Не удалось отправить запрос к {}", stream_url))?;
+            .with_context(|| format!("Не удалось отправить потоковый запрос {}", label))?;
 
         if !response.status().is_success() {
-            anyhow::bail!("Сервер вернул ошибку при запросе аудиопотока: HTTP {}", response.status());
+            anyhow::bail!(
+                "Сервер вернул ошибку при запросе {}: HTTP {}",
+                label,
+                response.status()
+            );
         }
 
-        let audio_bytes = response.bytes().await
-            .context("Ошибка чтения тела аудиопотока")?;
+        let total_len = response.content_length();
+        let hint_ext = extension_hint_from_content_type(
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+        );
+        let (writer, source) = StreamingAudioSource::pair(total_len, cancel_flag.clone());
+        let pump_task = tokio::spawn(Self::pump_response_chunks(response, writer, label.to_string(), cancel_flag));
 
-        info!("Загружено {} байт аудио. Декодирование...", audio_bytes.len());
-        Ok(audio_bytes)
+        Ok(OpenedAudioStream {
+            source,
+            hint_ext,
+            pump_task,
+        })
     }
 
-    /// Загрузка аудиопотока предпрослушивания кандидата по HTTP
-    pub async fn download_candidate_preview(&self, candidate_id: &str) -> Result<bytes::Bytes> {
-        let preview_url = self.config.endpoint_url("/api/tracks/candidates/preview");
-        info!("Загрузка превью трека-кандидата с: {} (ID: {})", preview_url, candidate_id);
+    async fn pump_response_chunks(
+        response: reqwest::Response,
+        writer: StreamingAudioWriter,
+        label: String,
+        cancel_flag: Arc<AtomicBool>,
+    ) {
+        let mut byte_stream = response.bytes_stream();
+        let mut total_bytes: u64 = 0;
 
-        let response = self.config
-            .authorized_get(&self.http_client, "/api/tracks/candidates/preview")
-            .query(&[("candidate_id", candidate_id)])
-            .send()
-            .await
-            .with_context(|| format!("Не удалось отправить запрос к {}", preview_url))?;
+        loop {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                writer.fail("Загрузка отменена");
+                return;
+            }
 
-        if !response.status().is_success() {
-            anyhow::bail!("Сервер вернул ошибку при запросе предпрослушивания: HTTP {}", response.status());
+            let next_chunk =
+                tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, byte_stream.next()).await;
+            match next_chunk {
+                Ok(Some(Ok(chunk))) => {
+                    total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                    if let Err(e) = writer.push_chunk(&chunk) {
+                        warn!("Остановка потоковой загрузки {}: {:#}", label, e);
+                        return;
+                    }
+                }
+                Ok(Some(Err(e))) => {
+                    let msg = format!("Ошибка чтения чанка потока {}: {}", label, e);
+                    warn!("{}", msg);
+                    writer.fail(msg);
+                    return;
+                }
+                Ok(None) => {
+                    debug!("Потоковая загрузка {} завершена ({} байт)", label, total_bytes);
+                    writer.finish();
+                    return;
+                }
+                Err(_) => {
+                    let msg = format!(
+                        "Таймаут ожидания очередного чанка потока {} ({} сек)",
+                        label,
+                        STREAM_CHUNK_IDLE_TIMEOUT.as_secs()
+                    );
+                    warn!("{}", msg);
+                    writer.fail(msg);
+                    return;
+                }
+            }
         }
+    }
 
-        let audio_bytes = response.bytes().await
-            .context("Ошибка чтения тела аудиопотока предпрослушивания")?;
+    /// Открытие прогрессивного HTTP-потока трека (без ожидания полной загрузки файла)
+    pub async fn open_track_stream(
+        &self,
+        track_id: i64,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<OpenedAudioStream> {
+        let stream_url = self.config.stream_url(track_id);
+        info!("Открытие потокового аудио с: {}", stream_url);
+        let req = self.stream_client.get(&stream_url);
+        self.open_streaming_response(req, &stream_url, cancel_flag).await
+    }
 
-        info!("Загружено {} байт превью-аудио. Декодирование...", audio_bytes.len());
-        Ok(audio_bytes)
+    /// Открытие прогрессивного HTTP-потока предпрослушивания кандидата
+    pub async fn open_candidate_preview_stream(
+        &self,
+        candidate_id: &str,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<OpenedAudioStream> {
+        let preview_url = self.config.endpoint_url("/api/tracks/candidates/preview");
+        info!(
+            "Открытие потокового превью кандидата с: {} (ID: {})",
+            preview_url, candidate_id
+        );
+        let req = self
+            .stream_client
+            .get(&preview_url)
+            .query(&[("candidate_id", candidate_id)]);
+        self.open_streaming_response(req, &preview_url, cancel_flag)
+            .await
     }
 
     /// Запрос списка треков с сервера при отсутствии локальной очереди

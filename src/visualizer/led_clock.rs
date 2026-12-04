@@ -270,7 +270,7 @@ impl DisplayFrame {
                     frame.digits[pd].e = true;
                 }
             } else if !is_next && pos < 7 {
-                let nd = (pos + 1) / 2;
+                let nd = pos.div_ceil(2);
                 if ((pos + 1) % 2) == 1 {
                     frame.digits[nd].b = true;
                     frame.digits[nd].c = true;
@@ -415,7 +415,7 @@ impl DisplayFrame {
 /// Аппаратный драйвер вывода в sysfs светодиодов Станции Мини 2
 pub struct LedHardwareDriver {
     segment_paths: Vec<(String, PathBuf)>,
-    last_state: [bool; 32],
+    last_written: [Option<u8>; 32],
     is_available: bool,
 }
 
@@ -448,7 +448,7 @@ impl LedHardwareDriver {
 
         Self {
             segment_paths: paths,
-            last_state: [false; 32],
+            last_written: [None; 32],
             is_available,
         }
     }
@@ -476,7 +476,7 @@ impl LedHardwareDriver {
         bits
     }
 
-    /// Быстрая отрисовка кадра: обновляет в sysfs ТОЛЬКО изменившиеся сегменты
+    /// Быстрая отрисовка кадра: обновляет в sysfs ТОЛЬКО изменившиеся сегменты (с учетом яркости)
     pub fn render(&mut self, frame: &DisplayFrame, brightness: u8) {
         if !self.is_available {
             return;
@@ -487,11 +487,12 @@ impl LedHardwareDriver {
         let off_str = "0\n";
 
         for (i, &state) in current_bits.iter().enumerate() {
-            if state != self.last_state[i] {
+            let target_val = if state { brightness } else { 0 };
+            if self.last_written[i] != Some(target_val) {
                 let (_, path) = &self.segment_paths[i];
                 let val_to_write = if state { on_str.as_bytes() } else { off_str.as_bytes() };
                 let _ = std::fs::write(path, val_to_write);
-                self.last_state[i] = state;
+                self.last_written[i] = Some(target_val);
             }
         }
     }
@@ -507,33 +508,16 @@ impl LedHardwareDriver {
         let off_str = "0\n";
 
         for (i, &state) in current_bits.iter().enumerate() {
+            let target_val = if state { brightness } else { 0 };
             let (_, path) = &self.segment_paths[i];
             let val_to_write = if state { on_str.as_bytes() } else { off_str.as_bytes() };
             let _ = std::fs::write(path, val_to_write);
-            self.last_state[i] = state;
+            self.last_written[i] = Some(target_val);
         }
     }
 
-    /// Сброс кэша состояния и гашение экрана: следующий кадр гарантированно запишет все 32 сегмента
+    /// Сброс программного кэша: следующий кадр запишет сегменты заново без промежуточного мигания нулями
     pub fn invalidate(&mut self) {
-        if !self.is_available {
-            return;
-        }
-        for (_, path) in &self.segment_paths {
-            let _ = std::fs::write(path, b"0\n");
-        }
-        self.last_state = [false; 32];
-    }
-
-    /// Полное погасание всех сегментов
-    #[allow(dead_code)]
-    pub fn turn_off_all(&mut self) {
-        if !self.is_available {
-            return;
-        }
-        for (i, (_, path)) in self.segment_paths.iter().enumerate() {
-            let _ = std::fs::write(path, b"0\n");
-            self.last_state[i] = false;
-        }
+        self.last_written = [None; 32];
     }
 }

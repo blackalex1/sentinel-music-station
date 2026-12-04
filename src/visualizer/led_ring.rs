@@ -118,6 +118,10 @@ impl LedRingDriver {
         }
     }
 
+    pub fn invalidate(&mut self) {
+        self.last_colors = [(u8::MAX, u8::MAX, u8::MAX); 6];
+    }
+
     /// Установка единого сплошного цвета для всех 6 светодиодов кольца
     pub fn set_solid(&mut self, r: u8, g: u8, b: u8) {
         self.set_colors(&[(r, g, b); 6]);

@@ -2,10 +2,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use anyhow::{Context, Result};
 use rodio::Source;
 
 /// Потоковый аудиоисточник с фоновым декодированием в отдельном потоке
-/// Буферизует ~1-2 секунды PCM-сэмплов в канале между потоком декодирования и ALSA
+/// Буферизует ~2 секунды PCM-сэмплов в канале между потоком декодирования и аудиовыводом
 pub struct BufferedStreamSource {
     receiver: mpsc::Receiver<Vec<f32>>,
     current_chunk: Option<Vec<f32>>,
@@ -14,6 +15,8 @@ pub struct BufferedStreamSource {
     sample_rate: u32,
     total_duration: Option<Duration>,
     stop_flag: Arc<AtomicBool>,
+    sample_buffer: Arc<Mutex<Vec<f32>>>,
+    visualizer_enabled: bool,
 }
 
 impl BufferedStreamSource {
@@ -21,7 +24,7 @@ impl BufferedStreamSource {
         source: I,
         sample_buffer: Arc<Mutex<Vec<f32>>>,
         visualizer_enabled: bool,
-    ) -> Self
+    ) -> Result<Self>
     where
         I: Source<Item = f32> + Send + 'static,
     {
@@ -31,14 +34,16 @@ impl BufferedStreamSource {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let thread_stop = stop_flag.clone();
 
-        // Буфер на 16 блоков по 2048 сэмплов (~0.7-1.5 сек предзагрузки)
-        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(16);
+        // Динамическая глубина буфера: ~2 секунды для 44.1кГц–192кГц PCM без underrun на Hi-Res
+        let chunk_size = 2048usize;
+        let buffer_chunks =
+            ((sample_rate as usize) * (channels as usize).max(1) * 2 / chunk_size).clamp(48, 384);
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(buffer_chunks);
 
         std::thread::Builder::new()
             .name("sentinel-decoder".to_string())
             .spawn(move || {
                 let mut source = source;
-                let chunk_size = 2048;
                 let mut chunk = Vec::with_capacity(chunk_size);
 
                 loop {
@@ -50,13 +55,6 @@ impl BufferedStreamSource {
                         Some(sample) => {
                             chunk.push(sample);
                             if chunk.len() >= chunk_size {
-                                if visualizer_enabled {
-                                    if let Ok(mut buf) = sample_buffer.try_lock() {
-                                        buf.clear();
-                                        buf.extend_from_slice(&chunk);
-                                    }
-                                }
-
                                 if tx.send(chunk).is_err() || thread_stop.load(Ordering::Relaxed) {
                                     // Плеер закрылся, переключил трек или запросил остановку
                                     break;
@@ -73,9 +71,9 @@ impl BufferedStreamSource {
                     }
                 }
             })
-            .expect("Не удалось запустить поток декодирования");
+            .context("Не удалось запустить поток декодирования аудио")?;
 
-        Self {
+        Ok(Self {
             receiver: rx,
             current_chunk: None,
             chunk_index: 0,
@@ -83,7 +81,9 @@ impl BufferedStreamSource {
             sample_rate,
             total_duration,
             stop_flag,
-        }
+            sample_buffer,
+            visualizer_enabled,
+        })
     }
 }
 
@@ -109,6 +109,13 @@ impl Iterator for BufferedStreamSource {
 
             match self.receiver.recv() {
                 Ok(chunk) => {
+                    // Передаем сэмплы в FFT-анализатор при фактической подаче в аудиовывод
+                    if self.visualizer_enabled {
+                        if let Ok(mut buf) = self.sample_buffer.try_lock() {
+                            buf.clear();
+                            buf.extend_from_slice(&chunk);
+                        }
+                    }
                     self.current_chunk = Some(chunk);
                     self.chunk_index = 0;
                 }

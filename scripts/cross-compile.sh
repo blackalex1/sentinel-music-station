@@ -4,7 +4,7 @@
 # ==============================================================================
 set -e
 
-TARGET="armv7-unknown-linux-musleabihf"
+TARGET="${TARGET:-armv7-unknown-linux-gnueabihf}"
 echo "=== Кросс-компиляция Sentinel Station под $TARGET ==="
 
 # Проверка наличия утилиты cross
@@ -12,11 +12,13 @@ if command -v cross >/dev/null 2>&1; then
     echo "[*] Использование утилиты 'cross'..."
     cross build --target "$TARGET" --release
 else
-    echo "[!] Утилита 'cross' не найдена. Установите ее командой:"
-    echo "    cargo install cross --git https://github.com/cross-rs/cross"
-    echo ""
-    echo "[*] Попытка сборки через стандартный cargo (требуется установленный arm-linux-musleabihf тулчейн)..."
-    rustup target add "$TARGET" || true
+    echo "[!] Утилита 'cross' не найдена. Попытка сборки через cargo (требуется arm-linux-gnueabihf тулчейн и ALSA dev/stub)..."
+    rustup target add "$TARGET"
+    if [ -x "./scripts/fake-pkg-config.sh" ] && [ -d "./libs/armv7" ]; then
+        export PKG_CONFIG="$(pwd)/scripts/fake-pkg-config.sh"
+        export PKG_CONFIG_ALLOW_CROSS=1
+        export SENTINEL_ARCH="armv7"
+    fi
     cargo build --target "$TARGET" --release
 fi
 

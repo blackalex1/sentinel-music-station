@@ -60,3 +60,27 @@ startup_greeting = false
 # false (по умолчанию) — строгая проверка сертификатов (рекомендуется при наличии Let's Encrypt / валидного домена)
 # true — разрешить самоподписанные сертификаты (например, при https://192.168.1.x:8000)
 allow_insecure_ssl = false
+
+# Яркость LED-экрана Станции (от 0 до 255)
+display_brightness = 200
+
+# Смещение часового пояса в часах (по умолчанию +3 для Москвы)
+timezone_offset_hours = 3
+
+# Включить обработку сенсорных кнопок на корпусе колонки
+buttons_enabled = true
+
+# Путь к файлу событий сенсорных кнопок evdev на колонке
+input_device_path = "/dev/input/event1"
+
+# Режим вывода звука: "auto", "both", "speaker", "aux"
+audio_routing = "auto"
+
+# Уровень программной громкости музыки при речи Алисы (Audio Ducking, 0.0..1.0)
+ducking_volume = 0.15
+
+# Путь к пользовательскому CA-сертификату (PEM или DER) для самоподписанного HTTPS сервера
+# tls_ca_cert_path = "/data/opt/sentinel-station/ca.crt"
+
+# SHA-256 отпечаток TLS-сертификата сервера (64 hex-символа, допускаются двоеточия)
+# tls_cert_sha256 = ""

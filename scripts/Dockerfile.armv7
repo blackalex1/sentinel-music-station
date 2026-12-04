@@ -1,5 +1,5 @@
 # Dockerfile для сборки бинарника Sentinel Station под 32-bit ARM (Яндекс.Станция)
-FROM rust:1.80-bullseye AS builder
+FROM rust:1.87-bookworm AS builder
 
 RUN dpkg --add-architecture armhf && \
     apt-get update && \
@@ -20,18 +20,24 @@ ENV CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
     PKG_CONFIG_PATH=/usr/lib/arm-linux-gnueabihf/pkgconfig
 
 WORKDIR /build
-COPY Cargo.toml ./
-# Кэширование зависимостей
-RUN mkdir src && echo "fn main() {}" > src/main.rs && \
-    cargo build --target armv7-unknown-linux-gnueabihf --release || true && \
-    rm -rf src
+COPY Cargo.toml Cargo.lock ./
+# Предзагрузка зависимостей без скрытия ошибок манифеста
+RUN cargo fetch
 
 COPY src ./src
 RUN cargo build --target armv7-unknown-linux-gnueabihf --release
 
+# Экспорт артефакта бинарника без несовместимого dynamic runtime внутри scratch
 FROM scratch AS export
-COPY --from=builder /etc/passwd /etc/passwd
-COPY --from=builder /etc/group /etc/group
 COPY --from=builder /build/target/armv7-unknown-linux-gnueabihf/release/sentinel-station /sentinel-station
+
+# Рабочий ARMv7 образ (требует QEMU / ARMv7 хост для запуска)
+FROM arm32v7/debian:bullseye-slim AS runtime
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libasound2 ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd -u 1000 -m appuser
+COPY --from=builder /build/target/armv7-unknown-linux-gnueabihf/release/sentinel-station /usr/local/bin/sentinel-station
 USER appuser
-HEALTHCHECK --interval=30s --timeout=5s CMD ["/sentinel-station", "--help"]
+HEALTHCHECK --interval=30s --timeout=5s CMD ["/usr/local/bin/sentinel-station", "--help"]
+ENTRYPOINT ["/usr/local/bin/sentinel-station"]

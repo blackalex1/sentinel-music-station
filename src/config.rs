@@ -90,6 +90,18 @@ pub struct StationConfig {
     /// Разрешать подключение к серверу с недоверенным/самоподписанным SSL сертификатом
     #[serde(default = "default_false", alias = "insecure_ssl")]
     pub allow_insecure_ssl: bool,
+
+    /// Путь к PEM/DER файлу корневого CA-сертификата для самоподписанных сертификатов сервера
+    #[serde(default)]
+    pub tls_ca_cert_path: Option<String>,
+
+    /// SHA-256 отпечаток сертификата сервера (hex, опционально двоеточия) для строгого pinning
+    #[serde(default)]
+    pub tls_cert_sha256: Option<String>,
+
+    /// Целевой device_id для режима TUI-контроллера (не сериализуется в TOML)
+    #[serde(skip)]
+    target_device_id: Option<String>,
 }
 
 fn default_server_url() -> String {
@@ -238,6 +250,9 @@ impl Default for StationConfig {
             ducking_volume: default_ducking_volume(),
             startup_greeting: false,
             allow_insecure_ssl: false,
+            tls_ca_cert_path: None,
+            tls_cert_sha256: None,
+            target_device_id: None,
         }
     }
 }
@@ -289,7 +304,6 @@ impl StationConfig {
         u.set_path("/api/remote/ws");
         u.query_pairs_mut()
             .clear()
-            .append_pair("token", &self.auth_token)
             .append_pair("device_id", &self.device_id)
             .append_pair("device_name", &self.device_name)
             .append_pair("device_type", &self.device_type);
@@ -319,27 +333,55 @@ impl StationConfig {
         self.endpoint_url(&format!("/api/covers/{}", track_id))
     }
 
-    /// Применение токена авторизации к исходящему HTTP-запросу
-    pub fn apply_auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    /// Формирует значение HTTP-заголовка Authorization: Bearer <token>
+    pub fn bearer_auth_header(&self) -> Option<String> {
         if self.auth_token.is_empty() {
-            request
+            None
         } else {
-            request.header("Authorization", format!("Bearer {}", self.auth_token))
+            Some(format!("Bearer {}", self.auth_token))
         }
     }
 
-    /// Создание настроенного HTTP-клиента с учётом allow_insecure_ssl и таймаута
+    /// Применение токена авторизации к исходящему HTTP-запросу
+    pub fn apply_auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.bearer_auth_header() {
+            Some(val) => request.header("Authorization", val),
+            None => request,
+        }
+    }
+
+    /// Создание настроенного HTTP-клиента с учётом TLS CA/pinning, allow_insecure_ssl и таймаута
     pub fn build_http_client(&self, timeout: Option<Duration>) -> Result<reqwest::Client> {
-        let mut builder = reqwest::Client::builder();
+        let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
         if let Some(t) = timeout {
             builder = builder.timeout(t);
         }
-        if self.allow_insecure_ssl {
+
+        if self.tls_cert_sha256.as_ref().is_some_and(|s| !s.trim().is_empty())
+            || self.tls_ca_cert_path.as_ref().is_some_and(|s| !s.trim().is_empty())
+        {
+            let tls_cfg = self.build_rustls_client_config()?.ok_or_else(|| {
+                anyhow::anyhow!("Не удалось собрать TLS конфигурацию из tls_ca_cert_path / tls_cert_sha256")
+            })?;
+            builder = builder.use_preconfigured_tls((*tls_cfg).clone());
+        } else if self.allow_insecure_ssl {
+            tracing::warn!(
+                "⚠️ TLS проверка SSL-сертификата отключена (allow_insecure_ssl = true). Рекомендуется указать tls_ca_cert_path или tls_cert_sha256."
+            );
             builder = builder
                 .danger_accept_invalid_certs(true)
                 .danger_accept_invalid_hostnames(true);
         }
         Ok(builder.build()?)
+    }
+
+    /// Формирует кастомный `rustls::ClientConfig` для CA/pinning или явного `allow_insecure_ssl`
+    pub fn build_rustls_client_config(&self) -> Result<Option<std::sync::Arc<rustls::ClientConfig>>> {
+        crate::connect::tls::build_client_config(
+            self.tls_ca_cert_path.as_deref(),
+            self.tls_cert_sha256.as_deref(),
+            self.allow_insecure_ssl,
+        )
     }
 
     /// Построение авторизованного GET-запроса к эндпоинту сервера
@@ -355,8 +397,9 @@ impl StationConfig {
         payload: serde_json::Value,
     ) -> reqwest::RequestBuilder {
         let endpoint = self.endpoint_url("/api/remote/command");
+        let target_id = self.target_device_id.as_deref().unwrap_or(&self.device_id);
         let req = client.post(&endpoint).json(&serde_json::json!({
-            "target_device_id": self.device_id,
+            "target_device_id": target_id,
             "command": command,
             "payload": payload,
         }));
@@ -366,10 +409,20 @@ impl StationConfig {
     /// Создание клонированной конфигурации для режима TUI-контроллера (remote)
     pub fn as_tui_remote_config(&self) -> Self {
         let mut tui_cfg = self.clone();
+        tui_cfg.target_device_id = Some(self.device_id.clone());
         tui_cfg.device_id = format!("{}-tui", self.device_id);
         tui_cfg.device_name = format!("{} (TUI)", self.device_name);
         tui_cfg.device_type = "remote".to_string();
         tui_cfg
+    }
+
+    /// Целевой device_id для фильтрации событий в TUI (если задан)
+    pub fn tui_target_device_id(&self) -> Option<&str> {
+        self.target_device_id.as_deref()
+    }
+
+    pub fn device_id_str(&self) -> &str {
+        &self.device_id
     }
 
     /// Проверка совпадения идентификатора устройства с текущим устройством конфигурации
@@ -400,13 +453,14 @@ mod tests {
     use super::*;
 
     fn sample_config() -> StationConfig {
-        let mut cfg = StationConfig::default();
-        cfg.server_url = "https://music.local:8000/".to_string();
-        cfg.auth_token = "tok_secret".to_string();
-        cfg.device_id = "station-1".to_string();
-        cfg.device_name = "Гостиная".to_string();
-        cfg.device_type = "player".to_string();
-        cfg
+        StationConfig {
+            server_url: "https://music.local:8000/".to_string(),
+            auth_token: "tok_secret".to_string(),
+            device_id: "station-1".to_string(),
+            device_name: "Гостиная".to_string(),
+            device_type: "player".to_string(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -423,13 +477,15 @@ mod tests {
         let cfg = sample_config();
         let ws = cfg.websocket_url().unwrap();
         assert!(ws.starts_with("wss://music.local:8000/api/remote/ws?"));
-        assert!(ws.contains("token=tok_secret"));
+        assert!(!ws.contains("token="));
         assert!(ws.contains("device_id=station-1"));
         assert!(cfg.is_same_device(Some("station-1")));
         assert!(!cfg.is_same_device(Some("other")));
 
         let tui = cfg.as_tui_remote_config();
         assert!(tui.is_same_device(Some("station-1-tui")));
+        assert_eq!(tui.tui_target_device_id(), Some("station-1"));
+        assert_eq!(tui.device_id_str(), "station-1-tui");
         let (tui_name, tui_server) = tui.tui_header_labels();
         assert_eq!(tui_name, "Гостиная (TUI)");
         assert_eq!(tui_server, "https://music.local:8000/");

@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,6 +9,110 @@ use tracing::{debug, info, warn};
 
 use crate::connect::protocol::{PlayerCommand, PlayerState};
 use crate::visualizer::DisplayCommand;
+
+enum TailMessage {
+    InitialLine(String),
+    InitialScanDone,
+    LiveLine(String),
+}
+
+fn spawn_log_tail_worker(
+    path: PathBuf,
+    scan_initial_tail: bool,
+    label: &'static str,
+) -> mpsc::Receiver<TailMessage> {
+    let (tx, rx) = mpsc::channel::<TailMessage>(256);
+    tokio::task::spawn_blocking(move || {
+        while !path.exists() {
+            if tx.is_closed() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("Не удалось открыть {} {}: {}. Мониторинг отключен.", label, path.display(), e);
+                return;
+            }
+        };
+
+        if scan_initial_tail {
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let check_offset = file_len.saturating_sub(8192);
+            let _ = file.seek(SeekFrom::Start(check_offset));
+            let mut init_reader = BufReader::new(&file);
+            let mut init_line = String::new();
+            while init_reader.read_line(&mut init_line).unwrap_or(0) > 0 {
+                if tx.blocking_send(TailMessage::InitialLine(init_line.clone())).is_err() {
+                    return;
+                }
+                init_line.clear();
+            }
+            if tx.blocking_send(TailMessage::InitialScanDone).is_err() {
+                return;
+            }
+        }
+
+        let _ = file.seek(SeekFrom::End(0));
+        let mut curr_file_ino = get_file_ino(&file);
+        let mut reader = BufReader::new(file);
+        let mut last_rotation_check = Instant::now();
+        let mut line_buffer = String::new();
+
+        loop {
+            if tx.is_closed() {
+                return;
+            }
+            line_buffer.clear();
+            match reader.read_line(&mut line_buffer) {
+                Ok(0) => {
+                    let now = Instant::now();
+                    if now.duration_since(last_rotation_check) >= Duration::from_secs(5) {
+                        last_rotation_check = now;
+                        let should_reopen = match get_path_stat(&path) {
+                            Some((path_ino, path_size)) => {
+                                let ino_changed = match (Some(path_ino), curr_file_ino) {
+                                    (Some(p), Some(c)) => p != c,
+                                    _ => false,
+                                };
+                                let size_dropped = match reader.stream_position() {
+                                    Ok(pos) => path_size < pos,
+                                    Err(_) => false,
+                                };
+                                ino_changed || size_dropped
+                            }
+                            None => false,
+                        };
+
+                        if should_reopen {
+                            if let Ok(mut new_file) = File::open(&path) {
+                                curr_file_ino = get_file_ino(&new_file);
+                                let new_len = new_file.metadata().map(|m| m.len()).unwrap_or(0);
+                                if new_len > 16384 {
+                                    let _ = new_file.seek(SeekFrom::End(-16384));
+                                }
+                                reader = BufReader::new(new_file);
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                Ok(_) => {
+                    if tx.blocking_send(TailMessage::LiveLine(line_buffer.clone())).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    warn!("Ошибка чтения {}: {}", label, e);
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+    });
+    rx
+}
 
 #[cfg(unix)]
 fn get_file_ino(file: &File) -> Option<u64> {
@@ -79,13 +183,14 @@ impl VoiceInterceptor {
     }
 
     /// Поиск PID медиадемона Яндекс.Музыки (maind --mediad) через /proc
+    #[cfg(unix)]
     pub fn find_mediad_pid() -> Option<u32> {
-        let entries = fs::read_dir("/proc").ok()?;
+        let entries = std::fs::read_dir("/proc").ok()?;
         for entry in entries.flatten() {
             if let Ok(name) = entry.file_name().into_string() {
                 if let Ok(pid) = name.parse::<u32>() {
                     let cmdline_path = entry.path().join("cmdline");
-                    if let Ok(cmdline) = fs::read_to_string(cmdline_path) {
+                    if let Ok(cmdline) = std::fs::read_to_string(cmdline_path) {
                         if cmdline.contains("--mediad") {
                             return Some(pid);
                         }
@@ -96,7 +201,14 @@ impl VoiceInterceptor {
         None
     }
 
+    #[cfg(not(unix))]
+    #[allow(dead_code)]
+    pub fn find_mediad_pid() -> Option<u32> {
+        None
+    }
+
     /// Проверка и разморозка mediad через SIGCONT (на случай, если он был заморожен предыдущей версией)
+    #[cfg(unix)]
     pub fn ensure_mediad_running() {
         if let Some(pid) = Self::find_mediad_pid() {
             unsafe {
@@ -105,19 +217,51 @@ impl VoiceInterceptor {
         }
     }
 
-    /// Безопасная остановка воспроизведения и отмена диалога Алисы через Quasar CLI
-    /// (Не замораживает mediad через SIGSTOP, предотвращая зависание экрана и IPC)
+    #[cfg(not(unix))]
+    pub fn ensure_mediad_running() {}
+
+    /// Безопасная остановка воспроизведения и отмена диалога Алисы через Quasar CLI (без sh -c)
+    #[cfg(unix)]
     pub fn stop_alice_playback() {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
         tokio::spawn(async {
-            let res = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg("{ sleep 0.5; echo o; sleep 0.2; echo c; sleep 0.1; echo x; } | LD_LIBRARY_PATH=/system/vendor/quasar/libs /system/vendor/quasar/maind --cli >/dev/null 2>&1")
-                .status()
-                .await;
-            if let Ok(status) = res {
+            let mut child = match tokio::process::Command::new("/system/vendor/quasar/maind")
+                .arg("--cli")
+                .env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    debug!("Не удалось запустить maind --cli: {}", e);
+                    return;
+                }
+            };
+
+            if let Some(mut stdin) = child.stdin.take() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = stdin.write_all(b"o\n").await;
+                let _ = stdin.flush().await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = stdin.write_all(b"c\n").await;
+                let _ = stdin.flush().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = stdin.write_all(b"x\n").await;
+                let _ = stdin.flush().await;
+            }
+
+            if let Ok(status) = child.wait().await {
                 debug!("Штатное воспроизведение и диалог Алисы сброшены (code: {:?})", status.code());
             }
         });
+    }
+
+    #[cfg(not(unix))]
+    pub fn stop_alice_playback() {
+        debug!("stop_alice_playback поддерживается только на Linux/Unix");
     }
 
     /// Запуск фонового мониторинга журналов голосового ввода и медиадемона (maind.log и mediad.log)
@@ -156,79 +300,24 @@ impl VoiceInterceptor {
     ) {
         info!("📻 Запуск монитора нативного медиадемона Quasar ({})", mediad_log_path.display());
 
-        while !mediad_log_path.exists() {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-
-        let mut file = match File::open(&mediad_log_path) {
-            Ok(f) => f,
-            Err(e) => {
-                warn!("Не удалось открыть mediad.log {}: {}. Мониторинг mediad отключен.", mediad_log_path.display(), e);
-                return;
-            }
-        };
-
-        let _ = file.seek(SeekFrom::End(0));
-        let mut curr_file_ino = get_file_ino(&file);
-        let mut reader = BufReader::new(file);
-        let mut last_rotation_check = Instant::now();
-        let mut line_buffer = String::new();
-
-        loop {
-            line_buffer.clear();
-            match reader.read_line(&mut line_buffer) {
-                Ok(0) => {
-                    let now = Instant::now();
-                    if now.duration_since(last_rotation_check) >= Duration::from_secs(5) {
-                        last_rotation_check = now;
-                        let should_reopen = match get_path_stat(&mediad_log_path) {
-                            Some((path_ino, path_size)) => {
-                                let ino_changed = match (Some(path_ino), curr_file_ino) {
-                                    (Some(p), Some(c)) => p != c,
-                                    _ => false,
-                                };
-                                let size_dropped = match reader.stream_position() {
-                                    Ok(pos) => path_size < pos,
-                                    Err(_) => false,
-                                };
-                                ino_changed || size_dropped
-                            }
-                            None => false,
-                        };
-
-                        if should_reopen {
-                            if let Ok(mut new_file) = File::open(&mediad_log_path) {
-                                curr_file_ino = get_file_ino(&new_file);
-                                let _ = new_file.seek(SeekFrom::End(0));
-                                reader = BufReader::new(new_file);
-                            }
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut rx = spawn_log_tail_worker(mediad_log_path, false, "mediad.log");
+        while let Some(msg) = rx.recv().await {
+            if let TailMessage::LiveLine(raw) = msg {
+                let line = raw.trim();
+                if line.is_empty() {
+                    continue;
                 }
-                Ok(_) => {
-                    let line = line_buffer.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
 
-                    if Self::is_mediad_playback_start(line) {
-                        if state_rx.borrow().is_playing {
-                            info!("📻 В mediad запущен нативный медиапоток Алисы: авто-пауза Sentinel Music и освобождение управления");
-                            let _ = is_active_tx.send(false);
-                            is_ducked.store(false, Ordering::SeqCst);
-                            let player_tx = player_tx.clone();
-                            let display_tx = display_tx.clone();
-                            tokio::spawn(async move {
-                                let _ = display_tx.send(DisplayCommand::PassThrough).await;
-                                let _ = player_tx.send(PlayerCommand::Pause).await;
-                            });
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!("Ошибка чтения mediad.log: {}", e);
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                if Self::is_mediad_playback_start(line) && state_rx.borrow().is_playing {
+                    info!("📻 В mediad запущен нативный медиапоток Алисы: авто-пауза Sentinel Music и освобождение управления");
+                    let _ = is_active_tx.send(false);
+                    is_ducked.store(false, Ordering::SeqCst);
+                    let player_tx = player_tx.clone();
+                    let display_tx = display_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = display_tx.send(DisplayCommand::PassThrough).await;
+                        let _ = player_tx.send(PlayerCommand::Pause).await;
+                    });
                 }
             }
         }
@@ -237,103 +326,20 @@ impl VoiceInterceptor {
     async fn run_loop(self) {
         info!("🎤 Запуск перехватчика голосовых команд Алисы (мониторинг: {})", self.log_path.display());
 
-        // Ожидаем появления файла лога, если система только загружается
-        while !self.log_path.exists() {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-
-        let mut file = match File::open(&self.log_path) {
-            Ok(f) => f,
-            Err(e) => {
-                warn!("Не удалось открыть лог Quasar {}: {}. Голосовой перехват отключен.", self.log_path.display(), e);
-                return;
-            }
-        };
-
         let mut in_call = false;
         let mut in_alarm_or_timer = false;
         let mut alarm_start_time: Option<Instant> = None;
 
-        // Проверяем последние 8 КБ лога, чтобы узнать, не идет ли уже звонок или будильник в момент запуска
-        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let check_offset = file_len.saturating_sub(8192);
-        let _ = file.seek(SeekFrom::Start(check_offset));
-        let mut init_reader = BufReader::new(&file);
-        let mut init_line = String::new();
-        while init_reader.read_line(&mut init_line).unwrap_or(0) > 0 {
-            let lower = init_line.to_lowercase();
-            if Self::is_call_start(&lower) {
-                in_call = true;
-            } else if Self::is_call_end(&lower) {
-                in_call = false;
-            }
-            if Self::is_alarm_or_timer_start(&lower) {
-                in_alarm_or_timer = true;
-                alarm_start_time = Some(Instant::now());
-            } else if Self::is_alarm_or_timer_end(&lower) {
-                in_alarm_or_timer = false;
-                alarm_start_time = None;
-            }
-            init_line.clear();
-        }
-        if in_call || in_alarm_or_timer {
-            info!("📞 При запуске обнаружен активный звонок или будильник/таймер — освобождаем кнопки для Алисы");
-            let _ = self.is_active_tx.send(false);
-            let display_tx = self.display_tx.clone();
-            tokio::spawn(async move {
-                let _ = display_tx.send(DisplayCommand::PassThrough).await;
-            });
-        }
-
-        // Перемещаемся в конец файла, чтобы обрабатывать только новые голосовые события
-        let _ = file.seek(SeekFrom::End(0));
-        let mut curr_file_ino = get_file_ino(&file);
-        let mut reader = BufReader::new(file);
-
         let mut last_phrase = String::new();
         let mut last_phrase_time = Instant::now();
-        let mut last_rotation_check = Instant::now();
         let mut duck_start_time: Option<Instant> = None;
 
-        let mut line_buffer = String::new();
+        let mut rx = spawn_log_tail_worker(self.log_path.clone(), true, "maind.log");
+        let mut duck_ticker = tokio::time::interval(Duration::from_millis(500));
 
         loop {
-            line_buffer.clear();
-            match reader.read_line(&mut line_buffer) {
-                Ok(0) => {
-                    // Конец файла (EOF): проверяем ротацию файла не чаще одного раза в 5 секунд (защита от statx flood)
-                    let now = Instant::now();
-                    if now.duration_since(last_rotation_check) >= Duration::from_secs(5) {
-                        last_rotation_check = now;
-
-                        let should_reopen = match get_path_stat(&self.log_path) {
-                            Some((path_ino, path_size)) => {
-                                let ino_changed = match (Some(path_ino), curr_file_ino) {
-                                    (Some(p), Some(c)) => p != c,
-                                    _ => false,
-                                };
-                                let size_dropped = match reader.stream_position() {
-                                    Ok(pos) => path_size < pos,
-                                    Err(_) => false,
-                                };
-                                ino_changed || size_dropped
-                            }
-                            None => false,
-                        };
-
-                        if should_reopen {
-                            if let Ok(mut new_file) = File::open(&self.log_path) {
-                                curr_file_ino = get_file_ino(&new_file);
-                                if let Ok(pos) = new_file.seek(SeekFrom::End(0)) {
-                                    if pos > 16384 {
-                                        let _ = new_file.seek(SeekFrom::End(0));
-                                    }
-                                }
-                                reader = BufReader::new(new_file);
-                            }
-                        }
-                    }
-                    // Защита от зависания приглушения: авто-восстановление громкости через 15 сек (только если Sentinel активен)
+            tokio::select! {
+                _ = duck_ticker.tick() => {
                     if self.is_ducked.load(Ordering::SeqCst) {
                         if let Some(start_t) = duck_start_time {
                             if start_t.elapsed() > Duration::from_secs(15) {
@@ -351,169 +357,174 @@ impl VoiceInterceptor {
                             }
                         }
                     }
-
-                    tokio::time::sleep(Duration::from_millis(150)).await;
                 }
-                Ok(_) => {
-                    let line = line_buffer.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
+                maybe_msg = rx.recv() => {
+                    let msg = match maybe_msg {
+                        Some(m) => m,
+                        None => break,
+                    };
 
-                    let lower = line.to_lowercase();
-                    let prev_busy = in_call || in_alarm_or_timer;
-
-                    // 0. Отслеживание активности Алисы и приглушение звука (Audio Ducking)
-                    let is_alice_activation = (line.contains("onPhraseSpotted:") && line.contains("activation"))
-                        || line.contains("onAliceStateChanged: LISTENING")
-                        || line.contains("onAliceStateChanged: BUSY")
-                        || line.contains("onAliceStateChanged: SPEAKING");
-
-                    let is_alice_idle = line.contains("onAliceStateChanged: IDLE")
-                        || line.contains("stopConversation");
-
-                    if is_alice_activation {
-                        if !self.is_ducked.swap(true, Ordering::SeqCst) {
-                            duck_start_time = Some(Instant::now());
-                            info!("🎙️ Обнаружена активность Алисы: приглушаем Sentinel Music и уступаем экран Алисе");
-                            let player_tx = self.player_tx.clone();
-                            let display_tx = self.display_tx.clone();
-                            tokio::spawn(async move {
-                                let _ = player_tx.send(PlayerCommand::Duck { ducked: true }).await;
-                                let _ = display_tx.send(DisplayCommand::PassThrough).await;
-                            });
+                    match msg {
+                        TailMessage::InitialLine(raw) => {
+                            let lower = raw.to_lowercase();
+                            if Self::is_call_start(&lower) {
+                                in_call = true;
+                            } else if Self::is_call_end(&lower) {
+                                in_call = false;
+                            }
+                            if Self::is_alarm_or_timer_start(&lower) {
+                                in_alarm_or_timer = true;
+                                alarm_start_time = Some(Instant::now());
+                            } else if Self::is_alarm_or_timer_end(&lower) {
+                                in_alarm_or_timer = false;
+                                alarm_start_time = None;
+                            }
                         }
-                    } else if is_alice_idle {
-                        if self.is_ducked.swap(false, Ordering::SeqCst) {
-                            duck_start_time = None;
-                            if *self.is_active_tx.borrow() {
-                                info!("🔊 Диалог Алисы завершен: восстанавливаем громкость Sentinel Music и возвращаем экран");
-                                let player_tx = self.player_tx.clone();
+                        TailMessage::InitialScanDone => {
+                            if in_call || in_alarm_or_timer {
+                                info!("📞 При запуске обнаружен активный звонок или будильник/таймер — освобождаем кнопки для Алисы");
+                                let _ = self.is_active_tx.send(false);
                                 let display_tx = self.display_tx.clone();
                                 tokio::spawn(async move {
-                                    let _ = player_tx.send(PlayerCommand::Duck { ducked: false }).await;
-                                    let _ = display_tx.send(DisplayCommand::PassThroughResume).await;
+                                    let _ = display_tx.send(DisplayCommand::PassThrough).await;
                                 });
                             }
                         }
-                    }
-
-                    // 0.1. Отслеживание нативных директив воспроизведения медиа Алисы (AudioPlayerCapability / AUDIO_PLAY)
-                    if Self::is_maind_playback_directive(line) {
-                        if self.state_rx.borrow().is_playing {
-                            info!("📻 В maind обнаружена директива запуска воспроизведения Алисы: авто-пауза Sentinel Music");
-                            let _ = self.is_active_tx.send(false);
-                            self.is_ducked.store(false, Ordering::SeqCst);
-                            let player_tx = self.player_tx.clone();
-                            let display_tx = self.display_tx.clone();
-                            tokio::spawn(async move {
-                                let _ = display_tx.send(DisplayCommand::PassThrough).await;
-                                let _ = player_tx.send(PlayerCommand::Pause).await;
-                            });
-                        }
-                    }
-
-                    // 1. Отслеживание состояния телефонных звонков (PJSIP / WebRTC)
-                    if Self::is_call_start(&lower) {
-                        if !in_call {
-                            in_call = true;
-                            info!("📞 Обнаружен входящий или исходящий звонок на Станции! (лог: {})", line);
-                        }
-                    } else if Self::is_call_end(&lower) {
-                        if in_call {
-                            in_call = false;
-                            info!("📴 Телефонный вызов на Станции завершен (лог: {})", line);
-                        }
-                    }
-
-                    // 2. Отслеживание срабатывания будильников и таймеров
-                    if Self::is_alarm_or_timer_start(&lower) {
-                        if !in_alarm_or_timer {
-                            in_alarm_or_timer = true;
-                            alarm_start_time = Some(Instant::now());
-                            info!("⏰ Сработал будильник или таймер на Станции! (лог: {})", line);
-                        }
-                    } else if Self::is_alarm_or_timer_end(&lower) {
-                        if in_alarm_or_timer {
-                            in_alarm_or_timer = false;
-                            alarm_start_time = None;
-                            info!("🔔 Будильник или таймер на Станции остановлен (лог: {})", line);
-                        }
-                    }
-
-                    // Авто-сброс будильника/таймера по таймауту (180 сек), если событие остановки не попало в лог
-                    if in_alarm_or_timer {
-                        if let Some(start_t) = alarm_start_time {
-                            if start_t.elapsed() > Duration::from_secs(180) {
-                                in_alarm_or_timer = false;
-                                alarm_start_time = None;
-                                info!("⏰ Таймаут активности будильника (3 мин) истек — сбрасываем флаг занятости");
+                        TailMessage::LiveLine(raw) => {
+                            let line = raw.trim();
+                            if line.is_empty() {
+                                continue;
                             }
-                        }
-                    }
 
-                    let curr_busy = in_call || in_alarm_or_timer;
+                            let lower = line.to_lowercase();
+                            let prev_busy = in_call || in_alarm_or_timer;
 
-                    if !prev_busy && curr_busy {
-                        info!("🔓 Освобождаем кнопки для Алисы (звонок/будильник/таймер) и приостанавливаем Sentinel Music");
-                        let _ = self.is_active_tx.send(false);
-                        let player_tx = self.player_tx.clone();
-                        let display_tx = self.display_tx.clone();
-                        tokio::spawn(async move {
-                            let _ = display_tx.send(DisplayCommand::PassThrough).await;
-                            let _ = player_tx.send(PlayerCommand::Pause).await;
-                        });
-                    } else if prev_busy && !curr_busy {
-                        info!("🔒 Возвращаем сенсорные кнопки под управление Sentinel Station");
-                        let _ = self.is_active_tx.send(true);
-                        let display_tx = self.display_tx.clone();
-                        tokio::spawn(async move {
-                            let _ = display_tx.send(DisplayCommand::PassThroughResume).await;
-                        });
-                    }
+                            // 0. Отслеживание активности Алисы и приглушение звука (Audio Ducking)
+                            let is_alice_activation = (line.contains("onPhraseSpotted:") && line.contains("activation"))
+                                || line.contains("onAliceStateChanged: LISTENING")
+                                || line.contains("onAliceStateChanged: BUSY")
+                                || line.contains("onAliceStateChanged: SPEAKING");
 
-                    // 3. Распознавание голосовых команд Алисы и локальных быстрых команд (Spotter)
-                    let phrase_opt = if line.contains("recognizedPhrase='") {
-                        Self::extract_recognized_phrase(line)
-                    } else if let Some(idx) = line.find("Command phrase spotted: ") {
-                        let spotted = line[idx + "Command phrase spotted: ".len()..].trim().to_lowercase();
-                        if spotted.is_empty() {
-                            None
-                        } else {
-                            Some(spotted)
-                        }
-                    } else {
-                        None
-                    };
+                            let is_alice_idle = line.contains("onAliceStateChanged: IDLE")
+                                || line.contains("stopConversation");
 
-                    if let Some(phrase) = phrase_opt {
-                        let now = Instant::now();
-                        // Защита от дублирования одной и той же фразы в пределах 2 секунд (например spotter + cloud ASR)
-                        if phrase == last_phrase && now.duration_since(last_phrase_time) < Duration::from_millis(2000) {
-                            continue;
-                        }
-                        last_phrase = phrase.clone();
-                        last_phrase_time = now;
+                            if is_alice_activation {
+                                if !self.is_ducked.swap(true, Ordering::SeqCst) {
+                                    duck_start_time = Some(Instant::now());
+                                    info!("🎙️ Обнаружена активность Алисы: приглушаем Sentinel Music и уступаем экран Алисе");
+                                    let player_tx = self.player_tx.clone();
+                                    let display_tx = self.display_tx.clone();
+                                    tokio::spawn(async move {
+                                        let _ = player_tx.send(PlayerCommand::Duck { ducked: true }).await;
+                                        let _ = display_tx.send(DisplayCommand::PassThrough).await;
+                                    });
+                                }
+                            } else if is_alice_idle && self.is_ducked.swap(false, Ordering::SeqCst) {
+                                duck_start_time = None;
+                                if *self.is_active_tx.borrow() {
+                                    info!("🔊 Диалог Алисы завершен: восстанавливаем громкость Sentinel Music и возвращаем экран");
+                                    let player_tx = self.player_tx.clone();
+                                    let display_tx = self.display_tx.clone();
+                                    tokio::spawn(async move {
+                                        let _ = player_tx.send(PlayerCommand::Duck { ducked: false }).await;
+                                        let _ = display_tx.send(DisplayCommand::PassThroughResume).await;
+                                    });
+                                }
+                            }
 
-                        // Явные команды активации Sentinel или запуска Потока обрабатываются ВСЕГДА,
-                        // даже если флаг звонка или будильника остался активным из-за бага
-                        let is_wake = Self::is_activation_phrase(&phrase) || Self::is_flow_phrase(&phrase);
-                        if is_wake {
-                            if curr_busy {
-                                info!("⚡ Явная команда активации/Потока '{}' сбрасывает флаг занятости", phrase);
+                            // 0.1. Отслеживание нативных директив воспроизведения медиа Алисы
+                            if Self::is_maind_playback_directive(line) && self.state_rx.borrow().is_playing {
+                                info!("📻 В maind обнаружена директива запуска воспроизведения Алисы: авто-пауза Sentinel Music");
+                                let _ = self.is_active_tx.send(false);
+                                self.is_ducked.store(false, Ordering::SeqCst);
+                                let player_tx = self.player_tx.clone();
+                                let display_tx = self.display_tx.clone();
+                                tokio::spawn(async move {
+                                    let _ = display_tx.send(DisplayCommand::PassThrough).await;
+                                    let _ = player_tx.send(PlayerCommand::Pause).await;
+                                });
+                            }
+
+                            // 1. Отслеживание состояния телефонных звонков (PJSIP / WebRTC)
+                            if Self::is_call_start(&lower) {
+                                if !in_call {
+                                    in_call = true;
+                                    info!("📞 Обнаружен входящий или исходящий звонок на Станции! (лог: {})", line);
+                                }
+                            } else if Self::is_call_end(&lower) && in_call {
                                 in_call = false;
+                                info!("📴 Телефонный вызов на Станции завершен (лог: {})", line);
+                            }
+
+                            // 2. Отслеживание срабатывания будильников и таймеров
+                            if Self::is_alarm_or_timer_start(&lower) {
+                                if !in_alarm_or_timer {
+                                    in_alarm_or_timer = true;
+                                    alarm_start_time = Some(Instant::now());
+                                    info!("⏰ Сработал будильник или таймер на Станции! (лог: {})", line);
+                                }
+                            } else if Self::is_alarm_or_timer_end(&lower) && in_alarm_or_timer {
                                 in_alarm_or_timer = false;
                                 alarm_start_time = None;
+                                info!("🔔 Будильник или таймер на Станции остановлен (лог: {})", line);
                             }
-                            self.handle_voice_phrase(&phrase);
-                        } else if !curr_busy {
-                            self.handle_voice_phrase(&phrase);
+
+                            if in_alarm_or_timer {
+                                if let Some(start_t) = alarm_start_time {
+                                    if start_t.elapsed() > Duration::from_secs(180) {
+                                        in_alarm_or_timer = false;
+                                        alarm_start_time = None;
+                                        info!("⏰ Таймаут активности будильника (3 мин) истек — сбрасываем флаг занятости");
+                                    }
+                                }
+                            }
+
+                            let curr_busy = in_call || in_alarm_or_timer;
+
+                            if !prev_busy && curr_busy {
+                                info!("🔓 Освобождаем кнопки для Алисы (звонок/будильник/таймер) и приостанавливаем Sentinel Music");
+                                let _ = self.is_active_tx.send(false);
+                                let player_tx = self.player_tx.clone();
+                                let display_tx = self.display_tx.clone();
+                                tokio::spawn(async move {
+                                    let _ = display_tx.send(DisplayCommand::PassThrough).await;
+                                    let _ = player_tx.send(PlayerCommand::Pause).await;
+                                });
+                            } else if prev_busy && !curr_busy {
+                                info!("🔒 Возвращаем сенсорные кнопки под управление Sentinel Station");
+                                let _ = self.is_active_tx.send(true);
+                                let display_tx = self.display_tx.clone();
+                                tokio::spawn(async move {
+                                    let _ = display_tx.send(DisplayCommand::PassThroughResume).await;
+                                });
+                            }
+
+                            // 3. Распознавание голосовых команд Алисы и локальных быстрых команд (Spotter)
+                            let phrase_opt = if line.contains("recognizedPhrase='") {
+                                Self::extract_recognized_phrase(line)
+                            } else if let Some(idx) = line.find("Command phrase spotted: ") {
+                                let spotted = line[idx + "Command phrase spotted: ".len()..].trim().to_lowercase();
+                                if spotted.is_empty() { None } else { Some(spotted) }
+                            } else {
+                                None
+                            };
+
+                            if let Some(phrase) = phrase_opt {
+                                let now = Instant::now();
+                                if phrase == last_phrase && now.duration_since(last_phrase_time) < Duration::from_millis(2000) {
+                                    continue;
+                                }
+                                last_phrase = phrase.clone();
+                                last_phrase_time = now;
+
+                                if !curr_busy {
+                                    self.handle_voice_phrase(&phrase);
+                                } else {
+                                    debug!("Голосовая фраза '{}' проигнорирована: активен звонок или будильник", phrase);
+                                }
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    warn!("Ошибка чтения лога Quasar: {}", e);
-                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
         }
@@ -1100,5 +1111,51 @@ impl VoiceInterceptor {
         }
 
         info!("ℹ️ Голосовой запрос Алисы пропущен без перехвата (не относится к музыке): '{}'", phrase);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mediad_and_maind_playback_detection() {
+        assert!(VoiceInterceptor::is_mediad_playback_start(
+            "2026-10-27 [audio] switchUserState to PLAYING"
+        ));
+        assert!(VoiceInterceptor::is_mediad_playback_start(
+            "audio_client.cpp: play, state=1"
+        ));
+        assert!(!VoiceInterceptor::is_mediad_playback_start(
+            "[voice ] Notification: Start type=VOICE"
+        ));
+
+        assert!(VoiceInterceptor::is_maind_playback_directive(
+            "RouteDirective: audio_play streamId=42"
+        ));
+        assert!(VoiceInterceptor::is_maind_playback_directive(
+            "via AudioPlayerCapability starting track"
+        ));
+        assert!(!VoiceInterceptor::is_maind_playback_directive(
+            "RouteDirective: audio_play pause streamId=42"
+        ));
+    }
+
+    #[test]
+    fn test_extract_recognized_phrase_and_intents() {
+        let extracted = VoiceInterceptor::extract_recognized_phrase(
+            "SpeechKit recognizedPhrase='Алиса включи поток'",
+        );
+        assert_eq!(extracted.as_deref(), Some("включи поток"));
+        assert!(VoiceInterceptor::is_flow_phrase(extracted.as_deref().unwrap()));
+
+        assert!(VoiceInterceptor::is_activation_phrase("включи сентинел"));
+        assert!(VoiceInterceptor::is_deactivation_phrase("верни алису"));
+        assert!(VoiceInterceptor::is_playback_control_phrase("следующий трек"));
+        assert!(VoiceInterceptor::is_alice_music_phrase("включи музыку"));
+        assert_eq!(
+            VoiceInterceptor::extract_recognized_phrase("recognizedPhrase='   '"),
+            None
+        );
     }
 }
